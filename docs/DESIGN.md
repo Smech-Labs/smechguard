@@ -43,6 +43,9 @@ These are load-bearing and easy to lose in a rewrite:
   timeout runs out. If the record outlived the set entry, an IP could come back,
   find its old score still >= 1.0, and be skipped by the `if (s->blocked) return;`
   early exit while no longer actually blocked. Keep the halving, keep the comment.
+  With escalating bans (section 5.2) the halving is taken against the TTL that
+  was *actually applied* to that ban, not the global `expires`, since the two are
+  no longer the same number.
 - **Timestamp dedup.** `process.c` tracks a monotonic high-water mark of
   `_SOURCE_REALTIME_TIMESTAMP` and discards entries at or below it. Journal
   rotation replays entries; without this, a rotation re-scores every offender in
@@ -150,6 +153,12 @@ allow = [
   "192.168.0.0/16",
 ]
 
+# Repeat offenders are banned for longer each time. See section 5.2.
+[escalate]
+factor = 2      # each further ban is this many times the last. 1 disables.
+max    = "7d"   # ceiling on an escalated ban.
+forget = "7d"   # quiet time after a ban ends before the history is dropped.
+
 [paths]
 nft          = "/usr/sbin/nft"
 ipset        = "/usr/sbin/ipset"
@@ -157,6 +166,11 @@ iptables     = "/usr/sbin/iptables"
 ip6tables    = "/usr/sbin/ip6tables"
 firewall-cmd = "/usr/sbin/firewall-cmd"
 ```
+
+Every scalar key is top-level and every table header comes last, because TOML
+binds bare keys to the most recent `[table]`. A `manage_rules` written below
+`[escalate]` would silently become `escalate.manage_rules` and be ignored.
+`--check` reports unknown keys for exactly this reason.
 
 Changes from `tallow.conf`:
 
@@ -167,6 +181,7 @@ Changes from `tallow.conf`:
 - `whitelist=` repeated N times becomes one `allow` array of CIDRs.
 - Durations are strings: `"30s"`, `"15m"`, `"1h"`, `"2h30m"`. A bare integer is
   accepted and read as seconds, so `expires = 3600` still works.
+- `[escalate]` is new: tallow had no memory of repeat offenders at all.
 
 ### 4.2 Rules: /etc/flagger/rules.d/*.toml and /usr/share/flagger/rules.d/*.toml
 
@@ -278,7 +293,7 @@ the journal iterator.
 pub enum Action {
     Ignore,
     Throttle { ip: IpAddr, ttl: Duration },
-    Ban      { ip: IpAddr, ttl: Duration },
+    Ban      { ip: IpAddr, ttl: Duration, offense: u32 },
 }
 
 impl Tracker {
@@ -286,22 +301,69 @@ impl Tracker {
     pub fn observe(&mut self, ip: IpAddr, score: f32,
                    ban: Option<Duration>, now: Instant) -> Action;
 
-    /// Drop expired records. Blocked ones expire at expires/2 (see 1.1).
+    /// Drop expired records. Blocked ones expire at half the applied TTL (1.1).
     pub fn prune(&mut self, now: Instant);
 }
 ```
 
 `observe` returns a decision; it never blocks anything itself. That is what makes
 the interesting logic -- score accumulation, the >= 1.0 threshold, the
-already-blocked short circuit, the half-life prune -- testable with `cargo test`
-as an ordinary user, with no journal, no root, and no nft. tallow's test suite
-needs libcheck and can only reach `process_entry`.
+already-blocked short circuit, the half-life prune, the escalation ladder --
+testable with `cargo test` as an ordinary user, with no journal, no root, and no
+nft. tallow's test suite needs libcheck and can only reach `process_entry`.
 
 Storage is `HashMap<IpAddr, Record>` instead of a `STAILQ`, so `observe` is O(1)
 against tallow's O(n), and `prune` is one `retain`. `malloc_trim` has no analogue
 and needs none.
 
-### 5.2 Matching
+### 5.2 Escalating bans
+
+tallow bans every offender for exactly `expires` and then forgets them
+completely. A bot that comes back every hour, forever, is treated as a first-time
+offender every single hour. flagger counts offenses and lengthens the ban:
+
+```
+ttl(n) = min(expires * factor^(n-1), max)      n = 1, 2, 3, ...
+```
+
+With the defaults (`expires = "1h"`, `factor = 2`, `max = "7d"`) that ladder is
+1h, 2h, 4h, 8h, 16h, 32h, 64h, then the 7d ceiling. `factor = 1` reproduces
+tallow's flat behavior exactly, which is the escape hatch if a site wants it.
+
+**The retention consequence, which is the whole difficulty.** Escalation needs to
+know how many times an address has been banned before. tallow's `prune()` deletes
+the record outright, so if flagger kept that behavior the offense count would die
+with the record and every offender would read as `n = 1` forever -- the feature
+would silently never fire. So a record now has *two* independent lifetimes:
+
+| Tier | Holds | Lives until |
+|---|---|---|
+| Score | `score`, and the `blocked` short-circuit | half the applied ban TTL if banned; else `last_seen + expires` |
+| Offense | `offenses`, `last_ban_end` | `last_ban_end + forget` |
+
+The score tier keeps tallow's semantics unchanged, including the half-life rule
+in 1.1. The offense tier outlives it, and is what the ladder reads. A record is
+evicted only when *both* tiers have lapsed; an address that was scored but never
+banned has no offense tier and is evicted on the score clock alone, so the memory
+profile for ordinary noise is what it always was.
+
+`forget` is measured from when the last ban *ended*, not when it started.
+Measuring from the start would mean a 7d ban with a 7d `forget` drops the history
+at the exact moment the ban lapses, and the ladder would reset for an offender
+who had just served the longest ban flagger can issue.
+
+Two deliberate exclusions:
+
+- **A throttle is not an offense.** Rule-level `ban = "10s"` fires on every single
+  match by design, so counting throttles would run an address up the ladder in
+  seconds. Only crossing the score threshold into a full ban increments `n`.
+- **Re-banning inside the half-life window does not double-count** in practice: a
+  blocked address is being DROPped, so it generates no further journal messages to
+  score. Between the half-life clear and the firewall entry's own expiry the score
+  restarts from zero, so re-reaching the threshold takes a full fresh 1.0 of
+  evidence. That is the safe direction to err in.
+
+### 5.3 Matching
 
 Rules are grouped by source. Each group compiles its own `RegexSet` plus the
 individual `Regex` objects:
@@ -326,7 +388,7 @@ otherwise capture group 1, so a hand-written rule with a plain group still works
 The captured text goes through `IpAddr::from_str`; on failure the match is
 dropped and logged once at debug level.
 
-### 5.3 Journal binding
+### 5.4 Journal binding
 
 One `unsafe extern "C"` block in `journal/sys.rs`, roughly:
 
@@ -352,7 +414,7 @@ unsafe extern "C" {
 files. Messages are not guaranteed UTF-8, so the wrapper uses
 `String::from_utf8_lossy` rather than assuming.
 
-### 5.4 Backends
+### 5.5 Backends
 
 ```rust
 pub trait Backend {
@@ -391,7 +453,7 @@ it already is: `nft delete table inet flagger`.
 The self-heal retry from `block.c` moves into a small wrapper around `block` so
 each impl stays dumb.
 
-### 5.5 Process integration
+### 5.6 Process integration
 
 - **sd_notify** without a crate: read `NOTIFY_SOCKET`, write `READY=1` after
   backend setup, and `WATCHDOG=1` each loop iteration if `WATCHDOG_USEC` is set.
