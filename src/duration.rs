@@ -8,6 +8,28 @@ use std::error::Error;
 use std::fmt;
 use std::time::Duration;
 
+use serde::Deserialize;
+
+/// A duration as it appears in TOML: `"1h"` or a bare `3600`. Shared by the
+/// config's `expires` and a rule's `ban` so the two never drift.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Spec {
+    /// `expires = 3600` -- tallow's spelling, read as seconds.
+    Secs(u64),
+    /// `expires = "1h"`.
+    Text(String),
+}
+
+impl Spec {
+    pub fn resolve(&self) -> Result<Duration, ParseError> {
+        match self {
+            Spec::Secs(n) => Ok(Duration::from_secs(*n)),
+            Spec::Text(s) => parse(s),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
     Empty,

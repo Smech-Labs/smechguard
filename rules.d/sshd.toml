@@ -1,0 +1,65 @@
+# sshd -- ported from tallow's data/sshd.json.
+#
+# %ip% expands to a capture group matching an IPv4 or IPv6 address. The text it
+# captures is then parsed as an address, which is what actually decides whether
+# a match counts -- so the pattern does not have to be exact, and you never have
+# to write a character class for an address by hand.
+#
+# `score` accumulates per address; reaching 1.0 bans for `expires`, doubling on
+# each further offense. `ban` is separate: it fires on every single match, for
+# that long, without touching the score.
+
+[source]
+identifier = ["sshd", "sshd-session"]
+
+# Six failures reach 1.0.
+[[rule]]
+score = 0.2
+regex = 'Failed .* for .* from %ip% port \d+ ssh2'
+
+[[rule]]
+score = 0.2
+regex = 'error: PAM: Authentication failure for .* from %ip%'
+
+[[rule]]
+score = 0.2
+ban   = "10s"
+regex = 'Invalid user .* from %ip% port \d+'
+
+[[rule]]
+score = 0.3
+ban   = "10s"
+regex = 'Did not receive identification string from %ip% port \d+'
+
+[[rule]]
+score = 0.4
+ban   = "15s"
+regex = 'Bad protocol version identification .* from %ip%'
+
+[[rule]]
+score = 0.4
+ban   = "15s"
+regex = 'Connection closed by authenticating user .* %ip% port \d+'
+
+[[rule]]
+score = 0.3
+ban   = "10s"
+regex = 'Received disconnect from %ip% port .*\[preauth\]'
+
+[[rule]]
+score = 0.3
+ban   = "10s"
+regex = 'Connection closed by %ip% port .*\[preauth\]'
+
+# Root is never a valid target for a password login on a sane host.
+[[rule]]
+score = 0.5
+ban   = "30s"
+regex = 'Failed .* for root from %ip% port \d+ ssh2'
+
+# Scanners probing for weak key exchange. The trailing period is escaped here;
+# tallow's JSON left it as an unanchored `.` wildcard.
+[[rule]]
+score = 0.6
+ban   = "1m"
+regex = 'Unable to negotiate with %ip% port \d+: no matching key exchange method found\.'

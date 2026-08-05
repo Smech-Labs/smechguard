@@ -182,23 +182,10 @@ impl Default for Config {
 // rejected. deny_unknown_fields is the whole point: a typo in tallow's config
 // was silently ignored, and the admin found out when an attacker was not banned.
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawDuration {
-    /// `expires = 3600` -- tallow's spelling, read as seconds.
-    Secs(u64),
-    /// `expires = "1h"`.
-    Text(String),
-}
-
-impl RawDuration {
-    fn resolve(self, path: &Path, key: &'static str) -> Result<Duration, Error> {
-        match self {
-            RawDuration::Secs(n) => Ok(Duration::from_secs(n)),
-            RawDuration::Text(s) => duration::parse(&s)
-                .map_err(|source| Error::Duration { path: path.to_path_buf(), key, source }),
-        }
-    }
+/// `duration::Spec` plus the file and key, so an error can say where it came from.
+fn resolve(spec: &duration::Spec, path: &Path, key: &'static str) -> Result<Duration, Error> {
+    spec.resolve()
+        .map_err(|source| Error::Duration { path: path.to_path_buf(), key, source })
 }
 
 #[derive(Deserialize)]
@@ -212,8 +199,8 @@ enum RawIpv6 {
 #[serde(deny_unknown_fields)]
 struct RawEscalate {
     factor: Option<u32>,
-    max: Option<RawDuration>,
-    forget: Option<RawDuration>,
+    max: Option<duration::Spec>,
+    forget: Option<duration::Spec>,
 }
 
 #[derive(Deserialize, Default)]
@@ -230,7 +217,7 @@ struct RawPaths {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Raw {
-    expires: Option<RawDuration>,
+    expires: Option<duration::Spec>,
     backend: Option<BackendChoice>,
     ipv6: Option<RawIpv6>,
     manage_rules: Option<bool>,
@@ -261,7 +248,7 @@ impl Config {
         let d = Config::default();
 
         let expires = match raw.expires {
-            Some(r) => r.resolve(path, "expires")?,
+            Some(ref r) => resolve(r, path, "expires")?,
             None => d.expires,
         };
 
@@ -288,11 +275,11 @@ impl Config {
         let escalate = Escalate {
             factor: re.factor.unwrap_or(d.escalate.factor),
             max: match re.max {
-                Some(r) => r.resolve(path, "escalate.max")?,
+                Some(ref r) => resolve(r, path, "escalate.max")?,
                 None => d.escalate.max,
             },
             forget: match re.forget {
-                Some(r) => r.resolve(path, "escalate.forget")?,
+                Some(ref r) => resolve(r, path, "escalate.forget")?,
                 None => d.escalate.forget,
             },
         };

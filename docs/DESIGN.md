@@ -559,11 +559,17 @@ Steps 2-5 need no root, no journal, and no firewall. That is most of the program
 
 - **Repository.** `~/git/flagger` is not a git repo yet. `git init` before step 1.
 - **`%ip%` and hostnames.** sshd logs a hostname instead of an address when
-  `UseDNS yes` is set. tallow's char class silently matched those and then fed
-  them to ipset, which rejected them. flagger will drop them at `IpAddr::from_str`
-  and log once. Should a rule be able to opt into resolving them? Recommendation:
-  no. Log the fact that the rule matched a non-address so the admin turns off
-  `UseDNS`, and leave it there.
+  `UseDNS yes` is set. tallow's `([0-9a-z:.]+)` matched those happily and fed
+  them to ipset, which rejected them. In flagger such a line does not match at
+  all -- `%ip%`'s v4 branch needs four dotted numbers and its v6 branch needs a
+  colon, so `scanner.example.com` satisfies neither, and the rule never fires.
+  That is quieter than the `IpAddr::from_str` rejection originally sketched here,
+  but it also means there is no natural place to warn the admin that `UseDNS` is
+  costing them every ban on that service. Options are a `--check` note, a
+  startup probe of `sshd_config`, or leaving it to documentation. Unresolved;
+  documentation for now. Should a rule be able to opt into resolving hostnames?
+  No -- a DNS lookup per log line, on attacker-controlled names, is not something
+  a banning daemon should be doing.
 - **A `%user%`-style macro family.** `%ip%` proves the concept. Whether a
   `%port%` or `%user%` follows depends on whether real rules want them; do not
   add them speculatively.

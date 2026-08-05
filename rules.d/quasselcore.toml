@@ -1,0 +1,9 @@
+# quasselcore -- ported from tallow's data/quasselcore.json.
+
+[source]
+identifier = "quasselcore"
+
+[[rule]]
+score = 0.3
+ban   = "10s"
+regex = '\[Info \] Non-authed client disconnected: %ip%'

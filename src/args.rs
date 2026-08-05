@@ -23,7 +23,9 @@ MODES:
     --check     Parse the config and every rule file, report, exit. Needs no
                 privileges.
     --test LINE Report which rules match LINE and what address they extract.
-                Needs no privileges.
+                Needs no privileges. Exits 0 if a rule matched and yielded an
+                address, 1 if nothing matched, 2 if a rule matched but its
+                pattern captured something that is not an address.
 
 OPTIONS:
     --config PATH     Config file (default /etc/flagger/flagger.toml).
@@ -61,6 +63,9 @@ pub struct Args {
     /// Searched in order; a basename in a later directory replaces the same
     /// basename from an earlier one, so /etc overrides /usr/share.
     pub rules_dirs: Vec<PathBuf>,
+    /// True when `--rules-dir` named them, in which case a missing one is an
+    /// error rather than a directory that simply has not been created yet.
+    pub rules_dirs_explicit: bool,
     pub dry_run: bool,
 }
 
@@ -95,6 +100,7 @@ impl Args {
             }
         }
 
+        let rules_dirs_explicit = !rules_dirs.is_empty();
         if rules_dirs.is_empty() {
             rules_dirs = DEFAULT_RULES_DIRS.iter().map(PathBuf::from).collect();
         }
@@ -102,6 +108,7 @@ impl Args {
         Ok(Args {
             mode,
             config_explicit: config.is_some(),
+            rules_dirs_explicit,
             config: config.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG)),
             rules_dirs,
             dry_run,

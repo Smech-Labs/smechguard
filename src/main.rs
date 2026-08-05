@@ -13,6 +13,8 @@ mod args;
 mod config;
 #[allow(dead_code)]
 mod duration;
+#[allow(dead_code)]
+mod rules;
 
 use std::process::ExitCode;
 
@@ -44,10 +46,62 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         Mode::Check => {
             let cfg = config::Config::load(&args.config, args.config_explicit)?;
+            let rs = rules::RuleSet::load(&args.rules_dirs, args.rules_dirs_explicit)?;
             print!("{}", cfg.summary());
+            print!("{}", rs.summary());
+            if rs.is_empty() {
+                eprintln!("<4>flagger: no rules loaded; the daemon would ban nothing");
+                return Ok(ExitCode::FAILURE);
+            }
             Ok(ExitCode::SUCCESS)
         }
-        Mode::Test(_) => unimplemented!("--test lands with rules.rs"),
+        Mode::Test(line) => {
+            let rs = rules::RuleSet::load(&args.rules_dirs, args.rules_dirs_explicit)?;
+            Ok(test_line(&rs, &line))
+        }
         Mode::Run => unimplemented!("the daemon lands with journal/ and main loop"),
+    }
+}
+
+/// `--test`: report every rule that fires on one line, and what it extracts.
+///
+/// The one thing tallow could not do. Its only way to find out whether a new
+/// pattern worked was to restart the daemon and wait for real traffic -- and a
+/// pattern that failed to compile called exit(EXIT_FAILURE) at startup, taking
+/// the firewall rules down with it.
+fn test_line(rs: &rules::RuleSet, line: &str) -> ExitCode {
+    let hits = rs.test(line);
+
+    for h in &hits {
+        let ban = match h.rule.ban {
+            Some(d) => format!("ban {:<5}", duration::format(d)),
+            None => "         ".to_string(),
+        };
+        let ip = match h.ip {
+            Some(ip) => format!("ip {ip}"),
+            None => "no address extracted".to_string(),
+        };
+        println!(
+            "{}:{:<3} score {:<5} {ban} {ip}",
+            h.group.name, h.rule.index, h.rule.score
+        );
+    }
+
+    println!(
+        "{} of {} rule{} matched",
+        hits.len(),
+        rs.rule_count(),
+        if rs.rule_count() == 1 { "" } else { "s" }
+    );
+
+    // Three outcomes, so a rule test suite can tell them apart: nothing matched
+    // (1) is an ordinary answer about a line, but a rule that matched and then
+    // captured a non-address (2) is a bug in that rule.
+    if hits.iter().any(|h| h.ip.is_none()) {
+        ExitCode::from(2)
+    } else if hits.is_empty() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
