@@ -5,8 +5,10 @@
 //! at the cost of denying access to potentially valid users. It does not stop a
 //! password guess that succeeds. See README.md.
 
-// A few helpers are reached only by tracker.rs and the backends, which have not
-// landed yet. Drop the attributes as those arrive.
+// tracker is exercised only by its own tests until the daemon loop wires it up;
+// the pending items in allow, duration and rules (CIDR containment, second
+// rendering, journal_matches) are what tracker, the backends and the journal
+// binding will reach for. Drop each attribute as its consumer lands.
 #[allow(dead_code)]
 mod allow;
 mod args;
@@ -15,6 +17,8 @@ mod config;
 mod duration;
 #[allow(dead_code)]
 mod rules;
+#[allow(dead_code)]
+mod tracker;
 
 use std::process::ExitCode;
 
