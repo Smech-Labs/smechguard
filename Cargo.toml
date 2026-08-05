@@ -1,0 +1,26 @@
+[package]
+name = "flagger"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Journal-tailing IP banner: scores log matches and hands repeat offenders to a firewall set"
+license = "GPL-3.0-or-later"
+authors = ["Auke Kok <sofar@foo-projects.org>"]
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "flagger"
+path = "src/main.rs"
+
+[dependencies]
+# Tiny arg parser; six flags do not justify clap in a daemon that runs as root.
+# Same call as ca-trust made.
+lexopt = "0.3"
+
+[profile.release]
+# Reproducibility and size: no debug paths baked in, one codegen unit.
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

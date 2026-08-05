@@ -1,0 +1,510 @@
+# flagger -- design
+
+A Rust rewrite of tallow (~/git/tallow, C, v22). Same core idea: tail the systemd
+journal, match messages against regular expressions, extract the source IP, score
+it, and hand repeat offenders to a firewall set. The mechanism is reworked around
+a pure policy core and a TOML rule format that an admin can actually read.
+
+Author: Auke Kok <sofar@foo-projects.org>. GPL-3.0-or-later, as tallow.
+
+Not a security application. The disclaimer in tallow's README carries over
+verbatim -- flagger reduces log clutter and resource waste at the cost of denying
+access to potentially valid users. It does not stop a password guess that
+succeeds.
+
+
+## 1. What tallow does today
+
+`main()` in `src/tallow.c` is the whole loop:
+
+1. `json_load_patterns()` reads `/usr/share/tallow/*.json` then `/etc/tallow/*.json`.
+2. `config_parse()` reads `/etc/tallow.conf`, a `key=value` file.
+3. `sd_journal_open()`, one `sd_journal_add_match()` per configured filter,
+   `sd_journal_seek_tail()`, drain to the end.
+4. Probe backends in order nft -> firewall-cmd -> iptables; run the winner's
+   `setup()` to create the set and the DROP rule.
+5. Loop on `sd_journal_wait()`. For each new entry, read `MESSAGE` and
+   `_SOURCE_REALTIME_TIMESTAMP`, call `process_entry()`, then `prune()`.
+6. `process_entry()` walks every compiled pattern, `pcre_exec()`s each one,
+   and on a 1-group match calls `find()`.
+7. `find()` rejects non-IP-ish strings and allowlisted addresses, then adds the
+   rule's `score` to that IP's running total. Total >= 1.0 -> full ban for
+   `expires`. Otherwise, if the rule carries `ban > 0`, a short throttle ban.
+8. `prune()` drops records older than `expires`, and drops *blocked* records at
+   `expires / 2`.
+9. SIGINT/SIGTERM -> `teardown()` -> exit.
+
+### 1.1 Behaviors that must survive the port
+
+These are load-bearing and easy to lose in a rewrite:
+
+- **Blocked records prune at half life.** `data.c:prune()` expires a blocked
+  record at `expires / 2`, deliberately *before* the firewall set entry's own
+  timeout runs out. If the record outlived the set entry, an IP could come back,
+  find its old score still >= 1.0, and be skipped by the `if (s->blocked) return;`
+  early exit while no longer actually blocked. Keep the halving, keep the comment.
+- **Timestamp dedup.** `process.c` tracks a monotonic high-water mark of
+  `_SOURCE_REALTIME_TIMESTAMP` and discards entries at or below it. Journal
+  rotation replays entries; without this, a rotation re-scores every offender in
+  the buffer.
+- **A throttle ban does not set `blocked`.** `block.c:block()` only sets
+  `s->blocked = true` when `instant_block == 0`. Short bans stay invisible to the
+  prune-at-half-life rule, which is correct -- they carry their own set timeout.
+- **Backend self-heal.** A failed `block()` triggers teardown -> sleep 1 ->
+  setup -> retry, three times, then exit. This recovers from someone flushing the
+  ruleset out from under the daemon (a `firewall-cmd --reload`, typically).
+- **Rotation handling.** `SD_JOURNAL_INVALIDATE` from `sd_journal_wait()` means
+  reseek to tail.
+
+### 1.2 Defects worth fixing rather than porting
+
+- **Rules are not scoped to their source.** `json_load_patterns()` flattens every
+  `items` array from every file into one global `patterns` list, and
+  `process_entry()` tests all of them against every message. The `filter` key only
+  ever becomes an `sd_journal_add_match()` call. So the dovecot pattern is tested
+  against sshd messages and vice versa -- wasted work, and a real false-positive
+  surface once a site adds a loose nginx rule. `man tallow.patterns` describes a
+  scoping that the code does not implement.
+- **IP "validation" is a character-set check.** `find()` uses
+  `strspn(ip, "0123456789abcdef:.")`, which exists to keep metacharacters out of
+  `system()`, not to validate an address. `1.2.3.4.5.6` and `...` both pass.
+- **The allowlist is string-prefix matching.** `whitelist_add()` records a length
+  when the entry ends in `.` or `:` and does `strncmp`. `10.` covers 10/8 by
+  accident of the dot. There is no way to express 100.64.0.0/10 at all.
+- **O(n) scan per message.** `blocks` is a `STAILQ` walked linearly in `find()`
+  for every match, and `patterns` is walked linearly for every message.
+- **Shell-quoting in setup.** `nft_setup()` builds `\\;`-escaped strings for
+  `system()`. Correct today, but it is a shell parser away from trouble and it
+  spawns five processes to create one table.
+
+Everything in 1.2 is fixed for free by the port; none of it requires new design.
+
+
+## 2. Non-goals
+
+- No JSON, no YAML, anywhere in the binary.
+- No async runtime. One thread, one blocking `sd_journal_wait()`.
+- No netlink/nftables-in-process. Shelling out to `nft` is a deliberate choice:
+  it keeps the dependency surface at zero and matches what an admin can reproduce
+  by hand from the man page.
+- No config compatibility with tallow. Clean break, per decision in section 4.
+- No state persistence across restarts. Bans live in the firewall set with their
+  own timeout and survive a daemon restart on their own; the score table does not,
+  and that is acceptable -- same as tallow.
+
+
+## 3. Dependencies
+
+Five direct crates. Every one is already vendored in your tree, so this adds no
+new recipe to urlinux.
+
+| Crate | Version | Already in | Why |
+|---|---|---|---|
+| `regex` | 1, `std` | urlinux `upstream-watcher` | Rule matching. `RegexSet` for one-pass. |
+| `toml` | 0.8, `parse` | urlinux workspace deps | Config and rules. |
+| `serde` | 1, `derive` | urlinux workspace deps | Deserialize into the config structs. |
+| `lexopt` | 0.3 | ca-trust | Argument parsing. Six flags do not justify clap. |
+| `libc` | 0.2 | urlinux workspace deps | `sigaction` for SIGTERM/SIGINT/SIGUSR1. |
+
+Plus `libsystemd` linked at build time for sd-journal -- the same runtime
+dependency tallow already has.
+
+`rustix` is deliberately absent: flagger writes no files, so boot-manager's
+atomic-write pattern has nothing to do here. If a future `--state-file` lands,
+pull in `rustix = { version = "1", features = ["fs"] }` and reuse
+`boot-manager/src/atomic.rs` rather than inventing a second one.
+
+One note on `toml` 0.8 + `serde` derive: it drags in the `proc-macro2`/`quote`/
+`syn` trio at build time. Extracting from `toml::Table` by hand would avoid that
+for maybe 120 lines of manual field plumbing. Recommendation is to take the derive
+-- urlinux already builds that trio, so the marginal cost is zero, and hand-rolled
+extraction is exactly where config bugs live.
+
+
+## 4. Configuration
+
+Two files, both TOML, both optional. Built-in defaults run a working sshd setup.
+
+### 4.1 /etc/flagger/flagger.toml
+
+```toml
+# Score/record lifetime, and the ban duration for a score-triggered ban.
+expires = "1h"
+
+# auto | nft | firewall-cmd | iptables
+backend = "auto"
+
+# auto | true | false. auto probes /proc/sys/net/ipv6, as tallow does.
+ipv6 = "auto"
+
+# Create the firewall table/set/rule on startup and remove them on exit.
+# Set false to manage them yourself; see flagger.toml(5) for the commands.
+manage_rules = true
+
+# Never banned. Real CIDR, both families.
+allow = [
+  "127.0.0.0/8",
+  "::1/128",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+]
+
+[paths]
+nft          = "/usr/sbin/nft"
+ipset        = "/usr/sbin/ipset"
+iptables     = "/usr/sbin/iptables"
+ip6tables    = "/usr/sbin/ip6tables"
+firewall-cmd = "/usr/sbin/firewall-cmd"
+```
+
+Changes from `tallow.conf`:
+
+- `nocreate = 1` becomes `manage_rules = false`. Positive sense; no double
+  negative in the common path.
+- `ipt_path` / `fwcmd_path` / `nft_path` were directories with the binary name
+  appended in C. `[paths]` names full binaries. More typing, no guessing.
+- `whitelist=` repeated N times becomes one `allow` array of CIDRs.
+- Durations are strings: `"30s"`, `"15m"`, `"1h"`, `"2h30m"`. A bare integer is
+  accepted and read as seconds, so `expires = 3600` still works.
+
+### 4.2 Rules: /etc/flagger/rules.d/*.toml and /usr/share/flagger/rules.d/*.toml
+
+Shipped rules live under `/usr/share`; admin rules under `/etc`. A file in `/etc`
+with the same basename replaces the shipped one entirely -- same override rule as
+tallow, and the same rule as every other drop-in directory on the system.
+
+`sshd.toml`, the full port of `data/sshd.json`:
+
+```toml
+[source]
+identifier = ["sshd", "sshd-session"]
+
+[[rule]]
+score = 0.2
+regex = 'Failed .* for .* from %ip% port \d+ ssh2'
+
+[[rule]]
+score = 0.2
+regex = 'error: PAM: Authentication failure for .* from %ip%'
+
+[[rule]]
+score = 0.2
+ban   = "10s"
+regex = 'Invalid user .* from %ip% port \d+'
+
+[[rule]]
+score = 0.3
+ban   = "10s"
+regex = 'Did not receive identification string from %ip% port \d+'
+
+[[rule]]
+score = 0.4
+ban   = "15s"
+regex = 'Bad protocol version identification .* from %ip%'
+
+[[rule]]
+score = 0.5
+ban   = "30s"
+regex = 'Failed .* for root from %ip% port \d+ ssh2'
+
+[[rule]]
+score = 0.6
+ban   = "1m"
+regex = 'Unable to negotiate with %ip% port \d+: no matching key exchange method found'
+```
+
+Five deliberate simplifications over the JSON:
+
+1. **`%ip%` replaces the hand-written character class.** Every single tallow rule
+   spells out `([0-9a-z:.]+)` -- a class that also matches `sshd`, `port`, and
+   most hostnames. `%ip%` expands to a permissive IPv4/IPv6 alternation wrapped in
+   a named capture group. The regex stays permissive on purpose: the extracted
+   text is then run through `IpAddr::from_str`, which is the actual authority. A
+   rule author never types an address pattern again.
+2. **No `MESSAGE=` prefix.** tallow matches against the raw journal field
+   including its `MESSAGE=` prefix, so every pattern carries it. flagger matches
+   the message body; the prefix is implicit.
+3. **`ban` is optional.** `"ban": 0` in JSON meant score-only. Here you omit the
+   key. Present means "ban immediately for this long, every time this matches",
+   which is what the C called an instant/throttle block.
+4. **TOML literal strings kill the double-backslash.** JSON forced `\\d+` and
+   `\\[preauth\\]`. Single-quoted TOML strings take the regex verbatim: `\d+`.
+5. **`[source]` binds the rules in the file to their journal filter**, and the
+   binding is real this time -- see section 5.2.
+
+`[source]` accepts three forms:
+
+```toml
+identifier = ["sshd", "sshd-session"]  # -> SYSLOG_IDENTIFIER=...
+unit       = "dovecot.service"         # -> _SYSTEMD_UNIT=...
+match      = { _COMM = "quasselcore" } # -> escape hatch, any journal field
+```
+
+All three lower to `sd_journal_add_match()` calls. Multiple values for one field
+OR together; different fields AND together -- that is sd-journal's own semantics,
+documented rather than reinvented.
+
+
+## 5. Architecture
+
+```
+src/
+  main.rs          wiring, signals, the loop
+  args.rs          lexopt
+  config.rs        flagger.toml   -> Config
+  rules.rs         rules.d/*.toml -> RuleSet, %ip% expansion, RegexSet build
+  duration.rs      "2h30m" -> Duration
+  allow.rs         CIDR parse + containment, no crate
+  tracker.rs       the policy core -- pure, no I/O
+  journal/
+    mod.rs         safe Iterator over matching entries
+    sys.rs         the unsafe extern "C" block, ~10 fns
+  backend/
+    mod.rs         trait Backend
+    nft.rs
+    firewalld.rs
+    iptables.rs
+  notify.rs        sd_notify READY/WATCHDOG, a datagram write, no crate
+```
+
+Following boot-manager's convention: `tracker` is pure and I/O-free, and it is the
+part worth testing. Everything that touches the world sits behind `Backend` and
+the journal iterator.
+
+### 5.1 The policy core
+
+```rust
+pub enum Action {
+    Ignore,
+    Throttle { ip: IpAddr, ttl: Duration },
+    Ban      { ip: IpAddr, ttl: Duration },
+}
+
+impl Tracker {
+    /// Score a match. `now` is injected -- no clock inside the core.
+    pub fn observe(&mut self, ip: IpAddr, score: f32,
+                   ban: Option<Duration>, now: Instant) -> Action;
+
+    /// Drop expired records. Blocked ones expire at expires/2 (see 1.1).
+    pub fn prune(&mut self, now: Instant);
+}
+```
+
+`observe` returns a decision; it never blocks anything itself. That is what makes
+the interesting logic -- score accumulation, the >= 1.0 threshold, the
+already-blocked short circuit, the half-life prune -- testable with `cargo test`
+as an ordinary user, with no journal, no root, and no nft. tallow's test suite
+needs libcheck and can only reach `process_entry`.
+
+Storage is `HashMap<IpAddr, Record>` instead of a `STAILQ`, so `observe` is O(1)
+against tallow's O(n), and `prune` is one `retain`. `malloc_trim` has no analogue
+and needs none.
+
+### 5.2 Matching
+
+Rules are grouped by source. Each group compiles its own `RegexSet` plus the
+individual `Regex` objects:
+
+```rust
+struct Group {
+    matches: Vec<JournalMatch>,  // what we told sd-journal to give us
+    set:     RegexSet,           // all patterns in this group, one automaton
+    rules:   Vec<Rule>,          // parallel to set, holds score/ban/regex
+}
+```
+
+Per message: identify the group from the entry's own fields, then one
+`set.matches(msg)` pass over the group's automaton, then a `captures()` only on
+the rules that actually hit. tallow runs `pcre_exec()` once per pattern per
+message unconditionally -- on a busy sshd with 30 loaded rules that is 30 full
+scans of every line. This is one scan, and it only scans the rules that belong to
+that service.
+
+The IP comes from the capture group named `ip` if present (which `%ip%` creates),
+otherwise capture group 1, so a hand-written rule with a plain group still works.
+The captured text goes through `IpAddr::from_str`; on failure the match is
+dropped and logged once at debug level.
+
+### 5.3 Journal binding
+
+One `unsafe extern "C"` block in `journal/sys.rs`, roughly:
+
+```rust
+#[link(name = "systemd")]
+unsafe extern "C" {
+    fn sd_journal_open(ret: *mut *mut c_void, flags: c_int) -> c_int;
+    fn sd_journal_close(j: *mut c_void);
+    fn sd_journal_add_match(j: *mut c_void, data: *const c_void, size: usize) -> c_int;
+    fn sd_journal_add_disjunction(j: *mut c_void) -> c_int;
+    fn sd_journal_seek_tail(j: *mut c_void) -> c_int;
+    fn sd_journal_next(j: *mut c_void) -> c_int;
+    fn sd_journal_previous(j: *mut c_void) -> c_int;
+    fn sd_journal_wait(j: *mut c_void, timeout_usec: u64) -> c_int;
+    fn sd_journal_get_data(j: *mut c_void, field: *const c_char,
+                           data: *mut *const c_void, len: *mut usize) -> c_int;
+}
+```
+
+`journal/mod.rs` wraps that in a `Journal` struct with a `Drop` impl that calls
+`sd_journal_close`, and exposes entries as a safe iterator yielding
+`(message: &str, timestamp: u64)`. All `unsafe` in the crate lives in these two
+files. Messages are not guaranteed UTF-8, so the wrapper uses
+`String::from_utf8_lossy` rather than assuming.
+
+### 5.4 Backends
+
+```rust
+pub trait Backend {
+    fn name(&self) -> &'static str;
+    fn probe(&self) -> bool;
+    fn setup(&mut self, cfg: &Config) -> Result<()>;
+    fn teardown(&mut self) -> Result<()>;
+    fn block(&mut self, ip: IpAddr, ttl: Duration) -> Result<()>;
+}
+```
+
+One `block`, not tallow's `block`/`block6` pair -- `IpAddr` already carries the
+family, so the v4/v6 split moves inside each impl where it belongs.
+
+Probe order is unchanged: nft, then firewall-cmd, then iptables as the
+always-succeeds fallback. An explicit `backend =` in the config skips probing.
+
+Every invocation is `Command::new(bin).args([...])` -- an argv exec, no shell,
+ever. tallow already does this for `block` via `run_cmd()`, but still uses
+`system()` for setup and teardown. In flagger, `nft` setup becomes a single
+process fed a batch script on stdin:
+
+```
+add table inet flagger
+add chain inet flagger input { type filter hook input priority filter; policy accept; }
+add set inet flagger v4 { type ipv4_addr; flags timeout; timeout 1h; }
+add rule inet flagger input ip saddr @v4 drop
+add set inet flagger v6 { type ipv6_addr; flags timeout; timeout 1h; }
+add rule inet flagger input ip6 saddr @v6 drop
+```
+
+One `nft -f -` instead of five `system()` calls, and every `\\;` escape in
+`tallow.c` disappears because no shell is involved. Teardown stays the one-liner
+it already is: `nft delete table inet flagger`.
+
+The self-heal retry from `block.c` moves into a small wrapper around `block` so
+each impl stays dumb.
+
+### 5.5 Process integration
+
+- **sd_notify** without a crate: read `NOTIFY_SOCKET`, write `READY=1` after
+  backend setup, and `WATCHDOG=1` each loop iteration if `WATCHDOG_USEC` is set.
+  A `UnixDatagram::send_to` and about 20 lines. Lets the unit be `Type=notify`,
+  so `systemctl start` blocks until the firewall rules genuinely exist.
+- **Log priority.** Prefix stderr lines with `<3>`/`<4>`/`<6>`; journald parses
+  the prefix and files the line at the right priority. tallow's `fprintf(stderr)`
+  lands everything at `err`. No dependency, no logging crate.
+- **SIGUSR1 dumps the score table** -- and unconditionally, not gated behind a
+  `-DDEBUG=1` build like tallow's, which means in practice nobody has ever used
+  it. Output goes to the journal at info.
+- **Unit hardening.** flagger needs `CAP_NET_ADMIN` and to exec `nft`, so
+  `DynamicUser` and `PrivateNetwork` are out, but the rest applies:
+  `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
+  `NoNewPrivileges=yes`, `MemoryDenyWriteExecute=yes`,
+  `RestrictAddressFamilies=AF_UNIX AF_NETLINK`, `SystemCallFilter=@system-service`,
+  `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW`.
+
+
+## 6. CLI
+
+tallow has no arguments at all. flagger gets a small set, and two of them are the
+reason `lexopt` is worth linking:
+
+```
+flagger                      run the daemon
+flagger --check              parse config + all rules, report, exit
+flagger --test <line>        show which rules match a line and what IP they extract
+flagger --config <path>      default /etc/flagger/flagger.toml
+flagger --rules-dir <path>   repeatable; default /usr/share then /etc
+flagger --dry-run            score and log decisions, never touch the firewall
+flagger --version
+```
+
+`--check` and `--test` are the features fail2ban users actually miss when they
+leave it -- `fail2ban-regex` is the one part of that tool worth keeping. Both run
+as an unprivileged user with no journal and no firewall, which makes writing a new
+rule an edit-and-check loop instead of an edit-restart-and-hope loop.
+
+```
+$ flagger --test 'Invalid user admin from 192.0.2.10 port 55232'
+rules.d/sshd.toml:[[rule]] #3   score 0.2  ban 10s   ip 192.0.2.10
+1 of 24 rules matched
+```
+
+`--dry-run` covers the deployment worry in tallow's README: run it for a day,
+read the journal, confirm it would not have banned your own users.
+
+
+## 7. Layout and build
+
+```
+flagger/
+  Cargo.toml           single crate, not a workspace -- ca-trust shape
+  Makefile             build/install/clean, like ca-trust and boot-manager
+  README.md
+  COPYING              GPL-3.0-or-later
+  docs/DESIGN.md       this file
+  man/flagger.8.md     pandoc -> flagger.8
+  man/flagger.toml.5.md
+  man/flagger.rules.5.md
+  systemd/flagger.service
+  rules.d/sshd.toml dovecot.toml quasselcore.toml
+  src/                 section 5
+  tests/               integration tests over the pure core
+```
+
+Section 8 of tallow.1 lives on: man pages stay authored in markdown and built
+with pandoc, so the source stays readable and the install produces real roff.
+
+`Cargo.toml` mirrors ca-trust's release profile -- `panic = "abort"`, `strip`,
+`lto = "fat"`, `codegen-units = 1`.
+
+Binary installs to `/usr/bin/flagger`, not `/usr/sbin` -- `/usr/sbin` is a symlink
+to `/usr/bin` on the systems this targets, and urlinux has no split.
+
+
+## 8. Implementation order
+
+Each step builds, tests, and is independently reviewable.
+
+1. **Skeleton.** `Cargo.toml`, `Makefile`, `COPYING`, arg parsing, `--version`.
+2. **`duration.rs` + `allow.rs`.** Pure, fully unit-tested, no dependencies on
+   anything else. CIDR containment for v4 and v6, including the mapped-v4 case.
+3. **`config.rs`.** flagger.toml -> Config, defaults, error messages that name the
+   file and key. `--check` starts working here.
+4. **`rules.rs`.** TOML -> RuleSet, `%ip%` expansion, RegexSet compilation.
+   `--test` starts working here. This is the step where the format earns its keep,
+   so port all three shipped rule files as fixtures and assert they compile.
+5. **`tracker.rs`.** The policy core and its tests. Port the scoring cases from
+   `tallow/tests/` plus the half-life prune case, which the C has no test for.
+6. **`backend/`.** nft first, with a `Backend` impl that records commands instead
+   of running them for tests. Then firewalld, then iptables.
+7. **`journal/`.** The FFI, the safe wrapper, rotation and dedup handling.
+8. **`main.rs`.** Wire it together, signals, `notify.rs`, the loop.
+9. **Packaging.** Unit file, man pages, install rules, `--dry-run` soak against a
+   real sshd on a real box before this replaces tallow anywhere.
+
+Steps 2-5 need no root, no journal, and no firewall. That is most of the program.
+
+
+## 9. Open questions
+
+- **Repository.** `~/git/flagger` is not a git repo yet. `git init` before step 1.
+- **`%ip%` and hostnames.** sshd logs a hostname instead of an address when
+  `UseDNS yes` is set. tallow's char class silently matched those and then fed
+  them to ipset, which rejected them. flagger will drop them at `IpAddr::from_str`
+  and log once. Should a rule be able to opt into resolving them? Recommendation:
+  no. Log the fact that the rule matched a non-address so the admin turns off
+  `UseDNS`, and leave it there.
+- **A `%user%`-style macro family.** `%ip%` proves the concept. Whether a
+  `%port%` or `%user%` follows depends on whether real rules want them; do not
+  add them speculatively.
+- **Score decay.** tallow's score never decays -- it accumulates until the whole
+  record expires. A half-life decay would be a behavior change, and possibly a
+  better one, but it is a separate proposal and not part of this port.
