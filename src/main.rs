@@ -5,7 +5,13 @@
 //! at the cost of denying access to potentially valid users. It does not stop a
 //! password guess that succeeds. See README.md.
 
+// allow and duration are consumed by config.rs and tracker.rs as those land;
+// until then only their own tests exercise them. Drop the attributes then.
+#[allow(dead_code)]
+mod allow;
 mod args;
+#[allow(dead_code)]
+mod duration;
 
 use std::process::ExitCode;
 
