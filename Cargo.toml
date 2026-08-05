@@ -17,6 +17,11 @@ path = "src/main.rs"
 # Tiny arg parser; six flags do not justify clap in a daemon that runs as root.
 # Same call as ca-trust made.
 lexopt = "0.3"
+# Config and rule files. `parse` only -- flagger reads TOML and never writes it.
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+# Deserialize target for the above. Same pins urlinux already carries, so
+# nothing here adds a recipe to that tree.
+serde = { version = "1", features = ["derive"] }
 
 [profile.release]
 # Reproducibility and size: no debug paths baked in, one codegen unit.

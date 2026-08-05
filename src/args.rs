@@ -55,6 +55,9 @@ pub enum Mode {
 pub struct Args {
     pub mode: Mode,
     pub config: PathBuf,
+    /// True when `--config` named it. An absent default config is fine; an
+    /// absent one the admin asked for by name is an error.
+    pub config_explicit: bool,
     /// Searched in order; a basename in a later directory replaces the same
     /// basename from an earlier one, so /etc overrides /usr/share.
     pub rules_dirs: Vec<PathBuf>,
@@ -98,6 +101,7 @@ impl Args {
 
         Ok(Args {
             mode,
+            config_explicit: config.is_some(),
             config: config.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG)),
             rules_dirs,
             dry_run,

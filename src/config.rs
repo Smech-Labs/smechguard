@@ -1,0 +1,611 @@
+//! `/etc/flagger/flagger.toml`.
+//!
+//! tallow's config was a `key=value` file parsed with `strtok`, with no error
+//! reporting at all: an unrecognised key, a misspelled one, or a value that
+//! failed to parse were all silently ignored, and `whitelist=10.` quietly became
+//! a string-prefix rule. Here every key is known, every value is validated, and
+//! `--check` prints the result back so an admin can see what was actually read.
+
+use std::error::Error as StdError;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::allow::{self, AllowList};
+use crate::duration;
+
+#[derive(Debug)]
+pub enum Error {
+    Read { path: PathBuf, source: io::Error },
+    Parse { path: PathBuf, source: toml::de::Error },
+    Duration { path: PathBuf, key: &'static str, source: duration::ParseError },
+    Allow { path: PathBuf, source: allow::ParseError },
+    Invalid { path: PathBuf, msg: String },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Read { path, source } => write!(f, "{}: {source}", path.display()),
+            Error::Parse { path, source } => write!(f, "{}: {source}", path.display()),
+            Error::Duration { path, key, source } => {
+                write!(f, "{}: {key}: {source}", path.display())
+            }
+            Error::Allow { path, source } => write!(f, "{}: allow: {source}", path.display()),
+            Error::Invalid { path, msg } => write!(f, "{}: {msg}", path.display()),
+        }
+    }
+}
+
+impl StdError for Error {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackendChoice {
+    /// Probe nft, then firewall-cmd, then iptables -- tallow's order.
+    Auto,
+    Nft,
+    FirewallCmd,
+    Iptables,
+}
+
+impl fmt::Display for BackendChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The spelling the config file uses, so --check output can be pasted back.
+        f.write_str(match self {
+            BackendChoice::Auto => "auto",
+            BackendChoice::Nft => "nft",
+            BackendChoice::FirewallCmd => "firewall-cmd",
+            BackendChoice::Iptables => "iptables",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6 {
+    /// Probe /proc/sys/net/ipv6, as tallow does.
+    Auto,
+    On,
+    Off,
+}
+
+impl fmt::Display for Ipv6 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Ipv6::Auto => "auto",
+            Ipv6::On => "true",
+            Ipv6::Off => "false",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Escalate {
+    /// Each further ban is this many times the last. 1 means no escalation,
+    /// which is tallow's behavior exactly.
+    pub factor: u32,
+    pub max: Duration,
+    /// Quiet time after a ban *ends* before the offense history is dropped.
+    pub forget: Duration,
+}
+
+impl Escalate {
+    /// Ban length for the n-th offense (n is 1-based).
+    ///
+    /// `min(base * factor^(n-1), max)`, saturating rather than overflowing --
+    /// with factor 4 and a 1h base, `base * factor^20` leaves u64 seconds well
+    /// behind, and the ceiling makes the result meaningless long before then.
+    pub fn ttl(&self, base: Duration, offense: u32) -> Duration {
+        let max = self.max.as_secs();
+        if self.factor <= 1 {
+            return Duration::from_secs(base.as_secs().min(max));
+        }
+
+        let mut secs = base.as_secs();
+        for _ in 1..offense.max(1) {
+            secs = secs.saturating_mul(self.factor as u64);
+            if secs >= max {
+                return self.max;
+            }
+        }
+        Duration::from_secs(secs.min(max))
+    }
+
+    /// The first `n` rungs, for `--check` to print.
+    pub fn ladder(&self, base: Duration, n: u32) -> Vec<Duration> {
+        (1..=n).map(|i| self.ttl(base, i)).collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    pub nft: PathBuf,
+    pub ipset: PathBuf,
+    pub iptables: PathBuf,
+    pub ip6tables: PathBuf,
+    pub firewall_cmd: PathBuf,
+}
+
+impl Default for Paths {
+    fn default() -> Self {
+        Paths {
+            nft: "/usr/sbin/nft".into(),
+            ipset: "/usr/sbin/ipset".into(),
+            iptables: "/usr/sbin/iptables".into(),
+            ip6tables: "/usr/sbin/ip6tables".into(),
+            firewall_cmd: "/usr/sbin/firewall-cmd".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Score-record lifetime, and the ban length for a first offense.
+    pub expires: Duration,
+    pub backend: BackendChoice,
+    pub ipv6: Ipv6,
+    pub manage_rules: bool,
+    pub allow: AllowList,
+    pub escalate: Escalate,
+    pub paths: Paths,
+    /// Where this came from, or the default path if no file was present.
+    pub source: PathBuf,
+    pub from_file: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            expires: Duration::from_secs(3600),
+            backend: BackendChoice::Auto,
+            ipv6: Ipv6::Auto,
+            manage_rules: true,
+            allow: AllowList::defaults(),
+            escalate: Escalate {
+                factor: 2,
+                max: Duration::from_secs(7 * 86400),
+                forget: Duration::from_secs(7 * 86400),
+            },
+            paths: Paths::default(),
+            source: PathBuf::from(crate::args::DEFAULT_CONFIG),
+            from_file: false,
+        }
+    }
+}
+
+// --- the wire format -------------------------------------------------------
+//
+// Separate from Config so every key can be optional and unknown keys can be
+// rejected. deny_unknown_fields is the whole point: a typo in tallow's config
+// was silently ignored, and the admin found out when an attacker was not banned.
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawDuration {
+    /// `expires = 3600` -- tallow's spelling, read as seconds.
+    Secs(u64),
+    /// `expires = "1h"`.
+    Text(String),
+}
+
+impl RawDuration {
+    fn resolve(self, path: &Path, key: &'static str) -> Result<Duration, Error> {
+        match self {
+            RawDuration::Secs(n) => Ok(Duration::from_secs(n)),
+            RawDuration::Text(s) => duration::parse(&s)
+                .map_err(|source| Error::Duration { path: path.to_path_buf(), key, source }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawIpv6 {
+    Bool(bool),
+    Text(String),
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawEscalate {
+    factor: Option<u32>,
+    max: Option<RawDuration>,
+    forget: Option<RawDuration>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawPaths {
+    nft: Option<PathBuf>,
+    ipset: Option<PathBuf>,
+    iptables: Option<PathBuf>,
+    ip6tables: Option<PathBuf>,
+    #[serde(rename = "firewall-cmd")]
+    firewall_cmd: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    expires: Option<RawDuration>,
+    backend: Option<BackendChoice>,
+    ipv6: Option<RawIpv6>,
+    manage_rules: Option<bool>,
+    allow: Option<Vec<String>>,
+    escalate: Option<RawEscalate>,
+    paths: Option<RawPaths>,
+}
+
+impl Config {
+    /// Read `path`. A missing file is only acceptable when the admin did not ask
+    /// for it by name: `--config /nope` is an error, an absent
+    /// `/etc/flagger/flagger.toml` is a config of pure defaults.
+    pub fn load(path: &Path, explicit: bool) -> Result<Config, Error> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !explicit => {
+                return Ok(Config { source: path.to_path_buf(), ..Config::default() });
+            }
+            Err(source) => return Err(Error::Read { path: path.to_path_buf(), source }),
+        };
+        Config::from_str(&text, path)
+    }
+
+    pub fn from_str(text: &str, path: &Path) -> Result<Config, Error> {
+        let raw: Raw = toml::from_str(text)
+            .map_err(|source| Error::Parse { path: path.to_path_buf(), source })?;
+
+        let d = Config::default();
+
+        let expires = match raw.expires {
+            Some(r) => r.resolve(path, "expires")?,
+            None => d.expires,
+        };
+
+        let ipv6 = match raw.ipv6 {
+            None => d.ipv6,
+            Some(RawIpv6::Bool(true)) => Ipv6::On,
+            Some(RawIpv6::Bool(false)) => Ipv6::Off,
+            Some(RawIpv6::Text(s)) if s == "auto" => Ipv6::Auto,
+            Some(RawIpv6::Text(s)) => {
+                return Err(Error::Invalid {
+                    path: path.to_path_buf(),
+                    msg: format!("ipv6: expected true, false or \"auto\", got \"{s}\""),
+                });
+            }
+        };
+
+        let allow = match raw.allow {
+            Some(entries) => AllowList::parse(&entries)
+                .map_err(|source| Error::Allow { path: path.to_path_buf(), source })?,
+            None => d.allow,
+        };
+
+        let re = raw.escalate.unwrap_or_default();
+        let escalate = Escalate {
+            factor: re.factor.unwrap_or(d.escalate.factor),
+            max: match re.max {
+                Some(r) => r.resolve(path, "escalate.max")?,
+                None => d.escalate.max,
+            },
+            forget: match re.forget {
+                Some(r) => r.resolve(path, "escalate.forget")?,
+                None => d.escalate.forget,
+            },
+        };
+
+        let rp = raw.paths.unwrap_or_default();
+        let paths = Paths {
+            nft: rp.nft.unwrap_or(d.paths.nft),
+            ipset: rp.ipset.unwrap_or(d.paths.ipset),
+            iptables: rp.iptables.unwrap_or(d.paths.iptables),
+            ip6tables: rp.ip6tables.unwrap_or(d.paths.ip6tables),
+            firewall_cmd: rp.firewall_cmd.unwrap_or(d.paths.firewall_cmd),
+        };
+
+        let cfg = Config {
+            expires,
+            backend: raw.backend.unwrap_or(d.backend),
+            ipv6,
+            manage_rules: raw.manage_rules.unwrap_or(d.manage_rules),
+            allow,
+            escalate,
+            paths,
+            source: path.to_path_buf(),
+            from_file: true,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        let bad = |msg: String| Error::Invalid { path: self.source.clone(), msg };
+
+        if self.expires.as_secs() == 0 {
+            return Err(bad("expires must be greater than zero".into()));
+        }
+        if self.escalate.factor == 0 {
+            return Err(bad("escalate.factor must be at least 1 (1 disables escalation)".into()));
+        }
+        // A ceiling below the base would make the *first* ban shorter than
+        // `expires`, which is not what a ceiling means to anyone.
+        if self.escalate.max < self.expires {
+            return Err(bad(format!(
+                "escalate.max ({}) is shorter than expires ({})",
+                duration::format(self.escalate.max),
+                duration::format(self.expires)
+            )));
+        }
+        if self.allow.is_empty() {
+            // Not fatal: an empty list is a legitimate, if brave, choice. tallow
+            // silently substituted its defaults instead, which meant you could
+            // not turn the allowlist off at all.
+            eprintln!("<4>flagger: allow list is empty; no address is exempt from banning");
+        }
+        Ok(())
+    }
+
+    /// The human-readable dump behind `--check`.
+    pub fn summary(&self) -> String {
+        let mut s = String::new();
+        let origin = if self.from_file { "" } else { " (absent, using defaults)" };
+        s.push_str(&format!("config: {}{}\n", self.source.display(), origin));
+        s.push_str(&format!("  expires       {}\n", duration::format(self.expires)));
+        s.push_str(&format!("  backend       {}\n", self.backend));
+        s.push_str(&format!("  ipv6          {}\n", self.ipv6));
+        s.push_str(&format!("  manage_rules  {}\n", self.manage_rules));
+
+        if self.escalate.factor <= 1 {
+            s.push_str("  escalate      off (factor 1): every ban lasts expires\n");
+        } else {
+            let ladder: Vec<String> = self
+                .escalate
+                .ladder(self.expires, 8)
+                .iter()
+                .map(|d| duration::format(*d))
+                .collect();
+            s.push_str(&format!(
+                "  escalate      factor {}, max {}, forget {}\n",
+                self.escalate.factor,
+                duration::format(self.escalate.max),
+                duration::format(self.escalate.forget)
+            ));
+            s.push_str(&format!("                bans: {} ...\n", ladder.join(" ")));
+        }
+
+        let n = self.allow.len();
+        s.push_str(&format!(
+            "  allow         {n} {}\n",
+            if n == 1 { "entry" } else { "entries" }
+        ));
+        for c in self.allow.iter() {
+            s.push_str(&format!("                {c}\n"));
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Config, Error> {
+        Config::from_str(text, Path::new("test.toml"))
+    }
+
+    fn ok(text: &str) -> Config {
+        parse(text).expect("config should parse")
+    }
+
+    #[test]
+    fn empty_file_is_all_defaults() {
+        let c = ok("");
+        let d = Config::default();
+        assert_eq!(c.expires, d.expires);
+        assert_eq!(c.backend, BackendChoice::Auto);
+        assert_eq!(c.ipv6, Ipv6::Auto);
+        assert!(c.manage_rules);
+        assert_eq!(c.escalate, d.escalate);
+        assert_eq!(c.paths, Paths::default());
+    }
+
+    #[test]
+    fn missing_file_is_defaults_only_when_not_asked_for_by_name() {
+        let p = Path::new("/nonexistent/flagger.toml");
+        let c = Config::load(p, false).expect("implicit missing config is fine");
+        assert!(!c.from_file);
+        assert!(matches!(Config::load(p, true), Err(Error::Read { .. })));
+    }
+
+    #[test]
+    fn durations_take_both_spellings() {
+        assert_eq!(ok(r#"expires = "2h""#).expires.as_secs(), 7200);
+        // tallow's spelling.
+        assert_eq!(ok("expires = 3600").expires.as_secs(), 3600);
+    }
+
+    #[test]
+    fn ipv6_tristate() {
+        assert_eq!(ok("ipv6 = true").ipv6, Ipv6::On);
+        assert_eq!(ok("ipv6 = false").ipv6, Ipv6::Off);
+        assert_eq!(ok(r#"ipv6 = "auto""#).ipv6, Ipv6::Auto);
+        let e = parse(r#"ipv6 = "yes""#).unwrap_err().to_string();
+        assert!(e.contains("ipv6"), "{e}");
+    }
+
+    #[test]
+    fn backend_names_are_kebab_case() {
+        assert_eq!(ok(r#"backend = "nft""#).backend, BackendChoice::Nft);
+        assert_eq!(
+            ok(r#"backend = "firewall-cmd""#).backend,
+            BackendChoice::FirewallCmd
+        );
+        assert!(parse(r#"backend = "pf""#).is_err());
+    }
+
+    /// The failure mode tallow had: a typo is silently ignored forever.
+    #[test]
+    fn unknown_keys_are_rejected() {
+        let e = parse("expries = 60").unwrap_err().to_string();
+        assert!(e.contains("expries"), "{e}");
+        let e = parse("[escalate]\nfacter = 2").unwrap_err().to_string();
+        assert!(e.contains("facter"), "{e}");
+    }
+
+    #[test]
+    fn allow_replaces_defaults_and_is_validated() {
+        let c = ok(r#"allow = ["100.64.0.0/10"]"#);
+        assert_eq!(c.allow.len(), 1);
+        assert!(c.allow.contains("100.64.0.1".parse().unwrap()));
+        assert!(!c.allow.contains("127.0.0.1".parse().unwrap()));
+
+        // A carried-over tallow entry must fail loudly, not silently.
+        let e = parse(r#"allow = ["10."]"#).unwrap_err().to_string();
+        assert!(e.contains("10."), "{e}");
+    }
+
+    #[test]
+    fn paths_table_and_the_dashed_key() {
+        let c = ok(r#"
+[paths]
+nft = "/sbin/nft"
+firewall-cmd = "/opt/bin/firewall-cmd"
+"#);
+        assert_eq!(c.paths.nft, PathBuf::from("/sbin/nft"));
+        assert_eq!(c.paths.firewall_cmd, PathBuf::from("/opt/bin/firewall-cmd"));
+        // Untouched keys keep their defaults.
+        assert_eq!(c.paths.ipset, Paths::default().ipset);
+    }
+
+    #[test]
+    fn validation() {
+        assert!(parse("expires = 0").is_err());
+        assert!(parse("[escalate]\nfactor = 0").is_err());
+        let e = parse(r#"expires = "1h"
+[escalate]
+max = "30m""#)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("shorter than expires"), "{e}");
+    }
+
+    // --- the escalation ladder ---------------------------------------------
+
+    fn esc(factor: u32, max_secs: u64) -> Escalate {
+        Escalate {
+            factor,
+            max: Duration::from_secs(max_secs),
+            forget: Duration::from_secs(0),
+        }
+    }
+
+    #[test]
+    fn ladder_doubles_then_caps() {
+        let e = esc(2, 7 * 86400);
+        let base = Duration::from_secs(3600);
+        let got: Vec<u64> = e.ladder(base, 9).iter().map(|d| d.as_secs()).collect();
+        assert_eq!(
+            got,
+            vec![3600, 7200, 14400, 28800, 57600, 115200, 230400, 460800, 604800]
+        );
+    }
+
+    #[test]
+    fn ladder_quadruples() {
+        let e = esc(4, 7 * 86400);
+        let base = Duration::from_secs(3600);
+        let got: Vec<u64> = e.ladder(base, 5).iter().map(|d| d.as_secs()).collect();
+        assert_eq!(got, vec![3600, 14400, 57600, 230400, 604800]);
+    }
+
+    /// factor 1 is the documented way back to tallow's flat behavior.
+    #[test]
+    fn factor_one_never_escalates() {
+        let e = esc(1, 7 * 86400);
+        let base = Duration::from_secs(3600);
+        for n in 1..100 {
+            assert_eq!(e.ttl(base, n), base, "offense {n}");
+        }
+    }
+
+    /// A large offense count must not overflow or spin; the ceiling ends it.
+    #[test]
+    fn ladder_saturates_at_absurd_offense_counts() {
+        let e = esc(4, 7 * 86400);
+        let base = Duration::from_secs(3600);
+        assert_eq!(e.ttl(base, u32::MAX), e.max);
+        assert_eq!(e.ttl(base, 1_000_000), e.max);
+    }
+
+    #[test]
+    fn offense_zero_is_treated_as_the_first() {
+        let e = esc(2, 7 * 86400);
+        let base = Duration::from_secs(3600);
+        assert_eq!(e.ttl(base, 0), base);
+        assert_eq!(e.ttl(base, 1), base);
+    }
+
+    /// The example in docs/DESIGN.md section 4.1, verbatim. Keeps the
+    /// documentation honest, and would have caught the `[escalate]` table being
+    /// written above the top-level keys -- TOML would have bound `manage_rules`
+    /// and `allow` to the escalate table, silently.
+    #[test]
+    fn the_documented_example_parses_to_the_documented_values() {
+        let c = ok(r#"
+expires = "1h"
+backend = "auto"
+ipv6 = "auto"
+manage_rules = true
+allow = [
+  "127.0.0.0/8",
+  "::1/128",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+]
+
+[escalate]
+factor = 2
+max    = "7d"
+forget = "7d"
+
+[paths]
+nft          = "/usr/sbin/nft"
+ipset        = "/usr/sbin/ipset"
+iptables     = "/usr/sbin/iptables"
+ip6tables    = "/usr/sbin/ip6tables"
+firewall-cmd = "/usr/sbin/firewall-cmd"
+"#);
+        assert_eq!(c.expires.as_secs(), 3600);
+        assert_eq!(c.backend, BackendChoice::Auto);
+        assert_eq!(c.ipv6, Ipv6::Auto);
+        assert!(c.manage_rules, "manage_rules must not be swallowed by [escalate]");
+        assert_eq!(c.allow.len(), 5, "allow must not be swallowed by [escalate]");
+        assert_eq!(c.escalate, Config::default().escalate);
+        assert_eq!(c.paths, Paths::default());
+    }
+
+    /// Every documented value is also the built-in default, so an admin with no
+    /// config file gets the same daemon as one who pasted the example.
+    #[test]
+    fn documented_example_matches_the_builtin_defaults() {
+        let d = Config::default();
+        assert_eq!(d.expires.as_secs(), 3600);
+        assert_eq!(duration::format(d.escalate.max), "7d");
+        assert_eq!(duration::format(d.escalate.forget), "7d");
+        assert_eq!(d.escalate.factor, 2);
+        assert_eq!(d.allow.len(), 5);
+    }
+
+    #[test]
+    fn summary_mentions_the_ladder() {
+        let s = ok("").summary();
+        assert!(s.contains("escalate"), "{s}");
+        assert!(s.contains("1h 2h 4h"), "{s}");
+        let flat = ok("[escalate]\nfactor = 1").summary();
+        assert!(flat.contains("off (factor 1)"), "{flat}");
+    }
+}

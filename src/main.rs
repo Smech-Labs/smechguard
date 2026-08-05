@@ -5,11 +5,12 @@
 //! at the cost of denying access to potentially valid users. It does not stop a
 //! password guess that succeeds. See README.md.
 
-// allow and duration are consumed by config.rs and tracker.rs as those land;
-// until then only their own tests exercise them. Drop the attributes then.
+// A few helpers are reached only by tracker.rs and the backends, which have not
+// landed yet. Drop the attributes as those arrive.
 #[allow(dead_code)]
 mod allow;
 mod args;
+mod config;
 #[allow(dead_code)]
 mod duration;
 
@@ -41,7 +42,11 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             println!("flagger {VERSION}");
             Ok(ExitCode::SUCCESS)
         }
-        Mode::Check => unimplemented!("--check lands with config.rs"),
+        Mode::Check => {
+            let cfg = config::Config::load(&args.config, args.config_explicit)?;
+            print!("{}", cfg.summary());
+            Ok(ExitCode::SUCCESS)
+        }
         Mode::Test(_) => unimplemented!("--test lands with rules.rs"),
         Mode::Run => unimplemented!("the daemon lands with journal/ and main loop"),
     }

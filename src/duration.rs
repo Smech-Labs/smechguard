@@ -99,6 +99,25 @@ pub fn secs(d: Duration) -> u64 {
     d.as_secs()
 }
 
+/// Render the way the config would have spelled it, for `--check` output and
+/// log lines: 9000 -> "2h30m". Round-trips through `parse`.
+pub fn format(d: Duration) -> String {
+    let mut n = d.as_secs();
+    if n == 0 {
+        return "0s".to_string();
+    }
+
+    let mut out = String::new();
+    for (mult, suffix) in [(86400, 'd'), (3600, 'h'), (60, 'm'), (1, 's')] {
+        if n >= mult {
+            out.push_str(&(n / mult).to_string());
+            out.push(suffix);
+            n %= mult;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +176,21 @@ mod tests {
         );
         assert!(matches!(parse("99999999999999999999"), Err(ParseError::Overflow(_))));
         assert!(matches!(parse("99999999999999999d"), Err(ParseError::Overflow(_))));
+    }
+
+    #[test]
+    fn formatting_round_trips() {
+        for s in ["0s", "30s", "15m", "1h", "2h30m", "7d", "1d1h1m1s"] {
+            let d = parse(s).expect(s);
+            assert_eq!(format(d), s, "{s}");
+            assert_eq!(parse(&format(d)).expect(s), d, "{s}");
+        }
+    }
+
+    #[test]
+    fn formatting_normalizes() {
+        assert_eq!(format(parse("90s").unwrap()), "1m30s");
+        assert_eq!(format(parse("3600").unwrap()), "1h");
     }
 
     #[test]
