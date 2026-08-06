@@ -12,14 +12,15 @@
 #[allow(dead_code)]
 mod allow;
 mod args;
-#[allow(dead_code)]
 mod backend;
 mod config;
+mod daemon;
 #[allow(dead_code)]
 mod duration;
-#[allow(dead_code)]
+mod journal;
+mod notify;
 mod rules;
-#[allow(dead_code)]
+mod signals;
 mod tracker;
 
 use std::process::ExitCode;
@@ -65,7 +66,26 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             let rs = rules::RuleSet::load(&args.rules_dirs, args.rules_dirs_explicit)?;
             Ok(test_line(&rs, &line))
         }
-        Mode::Run => unimplemented!("the daemon lands with journal/ and main loop"),
+        Mode::Run => {
+            let cfg = config::Config::load(&args.config, args.config_explicit)?;
+            let rules = rules::RuleSet::load(&args.rules_dirs, args.rules_dirs_explicit)?;
+            if rules.is_empty() {
+                // An empty filter set would match the entire journal, and a
+                // daemon with no rules bans nothing anyway.
+                return Err("no rules loaded; nothing to match against".into());
+            }
+
+            signals::install_handlers();
+
+            let ipv6 = cfg.ipv6.resolve();
+            if !ipv6 {
+                notify::logwarn!("ipv6 disabled: v6 addresses are scored but not blocked");
+            }
+            let nft = backend::nft::Nft::new(backend::Exec, &cfg, ipv6);
+
+            daemon::Daemon::new(cfg, rules, nft, args.dry_run).run()?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -91,6 +111,9 @@ fn test_line(rs: &rules::RuleSet, line: &str) -> ExitCode {
             "{}:{:<3} score {:<5} {ban} {ip}",
             h.group.name, h.rule.index, h.rule.score
         );
+        // The pattern as written, so a rule that fired unexpectedly names itself
+        // rather than leaving you to count [[rule]] blocks in the file.
+        println!("    {}", h.rule.source_text);
     }
 
     println!(

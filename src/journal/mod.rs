@@ -1,0 +1,265 @@
+//! A safe wrapper over sd-journal.
+//!
+//! Owns the `sd_journal*`, closes it on drop, and hands out entries one at a
+//! time. The unsafety is confined to this file and `sys.rs`.
+
+mod sys;
+
+use std::error::Error as StdError;
+use std::ffi::{CString, c_int, c_void};
+use std::fmt;
+use std::io;
+use std::ptr;
+use std::slice;
+use std::time::Duration;
+
+#[derive(Debug)]
+pub struct Error {
+    what: &'static str,
+    errno: i32,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.what, io::Error::from_raw_os_error(self.errno))
+    }
+}
+
+impl StdError for Error {}
+
+type Result<T> = std::result::Result<T, Error>;
+
+fn check(ret: c_int, what: &'static str) -> Result<c_int> {
+    if ret < 0 {
+        Err(Error { what, errno: -ret })
+    } else {
+        Ok(ret)
+    }
+}
+
+/// What `wait` observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// Nothing happened before the timeout.
+    Timeout,
+    /// New entries are available.
+    Append,
+    /// The journal was rotated; the cursor is meaningless and must be reset.
+    Invalidate,
+}
+
+pub struct Journal {
+    ptr: *mut sys::sd_journal,
+}
+
+impl Journal {
+    /// Open the local journal.
+    pub fn open() -> Result<Journal> {
+        let mut ptr: *mut sys::sd_journal = ptr::null_mut();
+        // SAFETY: `ptr` is a valid out-parameter; on success sd-journal writes an
+        // owned handle into it, which Drop closes exactly once.
+        check(
+            unsafe { sys::sd_journal_open(&mut ptr, sys::SD_JOURNAL_LOCAL_ONLY) },
+            "sd_journal_open",
+        )?;
+        Ok(Journal { ptr })
+    }
+
+    /// Install the filters, one disjunction-separated block per rule group.
+    ///
+    /// sd-journal ORs matches on the same field and ANDs across different
+    /// fields. That is right *within* a group -- `identifier` plus `_UID` should
+    /// both hold -- but wrong *between* groups, where an sshd file and a file
+    /// using `unit` would AND into a filter that matches nothing at all. tallow
+    /// added every filter flat and would have hit exactly that, latently: all
+    /// three of its shipped files happen to use SYSLOG_IDENTIFIER, so the bug
+    /// never showed. `sd_journal_add_disjunction` between groups is the fix.
+    ///
+    /// An empty `groups` installs no filter, which would match the entire
+    /// journal; callers must not do that, and the daemon refuses to start with
+    /// no rules.
+    pub fn add_matches(&mut self, groups: &[Vec<String>]) -> Result<()> {
+        for (i, group) in groups.iter().enumerate() {
+            if i > 0 {
+                // SAFETY: self.ptr is a live handle for the lifetime of &mut self.
+                check(
+                    unsafe { sys::sd_journal_add_disjunction(self.ptr) },
+                    "sd_journal_add_disjunction",
+                )?;
+            }
+            for m in group {
+                // SAFETY: the pointer and length describe `m`'s bytes, which
+                // outlive the call; sd-journal copies what it needs.
+                check(
+                    unsafe {
+                        sys::sd_journal_add_match(
+                            self.ptr,
+                            m.as_ptr() as *const c_void,
+                            m.len(),
+                        )
+                    },
+                    "sd_journal_add_match",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move to the end, discarding the backlog.
+    ///
+    /// flagger acts on what happens from now on; replaying a week of history at
+    /// startup would ban half the internet on a host that has been up a while.
+    pub fn seek_tail(&mut self) -> Result<()> {
+        // SAFETY: live handle.
+        check(unsafe { sys::sd_journal_seek_tail(self.ptr) }, "sd_journal_seek_tail")?;
+        // seek_tail lands *past* the last entry; previous() steps onto it so the
+        // following next() reports no more, rather than replaying the last one.
+        // SAFETY: live handle.
+        unsafe { sys::sd_journal_previous(self.ptr) };
+        while self.advance()? {}
+        Ok(())
+    }
+
+    /// Step to the next entry. False when the current batch is exhausted.
+    pub fn advance(&mut self) -> Result<bool> {
+        // SAFETY: live handle.
+        let r = check(unsafe { sys::sd_journal_next(self.ptr) }, "sd_journal_next")?;
+        Ok(r > 0)
+    }
+
+    pub fn wait(&mut self, timeout: Duration) -> Result<Wait> {
+        let usec = timeout.as_micros().min(u64::MAX as u128) as u64;
+        // SAFETY: live handle. Blocks up to `usec`.
+        let r = check(unsafe { sys::sd_journal_wait(self.ptr, usec) }, "sd_journal_wait")?;
+        Ok(match r {
+            sys::SD_JOURNAL_APPEND => Wait::Append,
+            sys::SD_JOURNAL_INVALIDATE => Wait::Invalidate,
+            sys::SD_JOURNAL_NOP => Wait::Timeout,
+            // sd-journal documents only these three; treat anything else as a
+            // reason to look again rather than as a fatal error.
+            _ => Wait::Append,
+        })
+    }
+
+    /// Read one field off the current entry, with its `FIELD=` prefix stripped.
+    ///
+    /// Returns None when the entry does not carry the field, which is ordinary:
+    /// not every message has `_SYSTEMD_UNIT`. Journal values are arbitrary
+    /// bytes, so this is lossy rather than assuming UTF-8.
+    pub fn field(&self, name: &str) -> Option<String> {
+        let cname = CString::new(name).ok()?;
+        let mut data: *const c_void = ptr::null();
+        let mut len: usize = 0;
+
+        // SAFETY: live handle; `cname` is NUL-terminated and outlives the call;
+        // `data`/`len` are valid out-parameters.
+        let r = unsafe {
+            sys::sd_journal_get_data(self.ptr, cname.as_ptr(), &mut data, &mut len)
+        };
+        if r < 0 || data.is_null() {
+            return None;
+        }
+
+        // SAFETY: on success sd-journal guarantees `data`/`len` describe a
+        // readable buffer it owns, valid until the cursor next moves. The copy
+        // below ends the borrow before this function returns.
+        let bytes = unsafe { slice::from_raw_parts(data as *const u8, len) };
+
+        let prefix = name.len() + 1; // "FIELD="
+        if bytes.len() < prefix {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&bytes[prefix..]).into_owned())
+    }
+
+    /// `_SOURCE_REALTIME_TIMESTAMP` in microseconds, 0 when absent.
+    ///
+    /// The high-water mark behind the dedup in the main loop.
+    pub fn source_timestamp(&self) -> u64 {
+        self.field("_SOURCE_REALTIME_TIMESTAMP")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: the handle came from sd_journal_open, has not been closed,
+            // and is unreachable after this.
+            unsafe { sys::sd_journal_close(self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opening the journal needs no privileges; reading it may yield nothing for
+    /// an unprivileged user, which is fine -- this only proves the linkage and
+    /// the handle lifecycle, including Drop.
+    #[test]
+    fn open_and_close() {
+        match Journal::open() {
+            Ok(j) => drop(j),
+            // A container without /var/log/journal is a legitimate outcome.
+            Err(e) => eprintln!("skipping: journal unavailable: {e}"),
+        }
+    }
+
+    #[test]
+    fn matches_and_seek_do_not_error() {
+        let Ok(mut j) = Journal::open() else {
+            eprintln!("skipping: journal unavailable");
+            return;
+        };
+        j.add_matches(&[
+            vec!["SYSLOG_IDENTIFIER=sshd".to_string()],
+            vec!["_SYSTEMD_UNIT=dovecot.service".to_string()],
+        ])
+        .expect("disjoint groups must install cleanly");
+        j.seek_tail().expect("seek_tail");
+        // At the tail there is nothing left to read.
+        assert!(!j.advance().expect("advance"));
+    }
+
+    /// `wait` must return within its timeout and never error.
+    ///
+    /// Deliberately not asserting `Timeout`, even with a filter nothing can
+    /// match: sd_journal_wait reports on the journal *files*, not on our
+    /// matches, so any service rotating or creating a journal file yields
+    /// `Invalidate` regardless of what we filtered for. On a live host that is
+    /// routine rather than exceptional -- which is why the daemon treats
+    /// Invalidate as a reseek, not as an incident.
+    #[test]
+    fn wait_returns_within_its_timeout() {
+        let Ok(mut j) = Journal::open() else {
+            eprintln!("skipping: journal unavailable");
+            return;
+        };
+        j.add_matches(&[vec!["SYSLOG_IDENTIFIER=flagger-test-nonexistent".to_string()]])
+            .expect("add_matches");
+        j.seek_tail().expect("seek_tail");
+
+        let started = std::time::Instant::now();
+        j.wait(Duration::from_millis(50)).expect("wait must not error");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "wait overran its timeout badly"
+        );
+    }
+
+    #[test]
+    fn a_missing_field_is_none_not_an_error() {
+        let Ok(mut j) = Journal::open() else {
+            eprintln!("skipping: journal unavailable");
+            return;
+        };
+        j.seek_tail().expect("seek_tail");
+        // No entry is selected, so every field read must decline rather than
+        // panic or return garbage.
+        assert!(j.field("NO_SUCH_FIELD_AT_ALL").is_none());
+    }
+}

@@ -1,0 +1,49 @@
+[Unit]
+Description=flagger journal-tailing IP banner
+Documentation=man:flagger(8) man:flagger.toml(5) man:flagger.rules(5)
+After=systemd-journald.service nftables.service firewalld.service
+Wants=systemd-journald.service
+
+[Service]
+# flagger sends READY=1 only after the nft table, sets and rules exist, so
+# `systemctl start` blocks until it is genuinely filtering rather than returning
+# the moment the process started.
+Type=notify
+ExecStart=/usr/bin/flagger
+Restart=always
+RestartSec=3
+WatchdogSec=60
+# Log processing should never compete with the services being protected.
+Nice=10
+
+# Hardening. CAP_NET_ADMIN is needed to change the ruleset and nft has to be
+# executable, so DynamicUser=, PrivateNetwork= and NoExecPaths= are all out.
+# Everything else that does not break those two requirements is on.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+# AF_NETLINK is how nft talks to the kernel; AF_UNIX carries sd_notify.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

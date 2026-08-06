@@ -87,12 +87,13 @@ impl Source {
     }
 
     /// Does an entry belong to this group? `lookup` reads a field off the entry.
-    pub fn matches_entry<'a, F>(&self, lookup: F) -> bool
+    pub fn matches_entry<S, F>(&self, lookup: F) -> bool
     where
-        F: Fn(&str) -> Option<&'a str>,
+        S: AsRef<str>,
+        F: Fn(&str) -> Option<S>,
     {
         self.fields.iter().all(|(k, vs)| match lookup(k) {
-            Some(v) => vs.iter().any(|want| want == v),
+            Some(v) => vs.iter().any(|want| want == v.as_ref()),
             None => false,
         })
     }
@@ -118,7 +119,6 @@ pub struct Rule {
     pub regex: Regex,
     /// As written in the file, before `%ip%` expansion -- for `--test` output.
     pub source_text: String,
-    pub file: PathBuf,
     /// 1-based `[[rule]]` ordinal within its file.
     pub index: usize,
 }
@@ -167,13 +167,26 @@ impl RuleSet {
         self.rule_count() == 0
     }
 
-    /// Every journal match across every group, deduplicated.
-    pub fn journal_matches(&self) -> Vec<String> {
+    /// Journal matches grouped per rule file.
+    ///
+    /// Kept grouped rather than flattened because sd-journal ANDs across
+    /// different fields: two groups filtering on different fields must be
+    /// separated by a disjunction or the combined filter matches nothing. See
+    /// `journal::Journal::add_matches`.
+    pub fn match_groups(&self) -> Vec<Vec<String>> {
+        self.groups.iter().map(|g| g.source.journal_matches()).collect()
+    }
+
+    /// Every journal field any group selects on, deduplicated.
+    ///
+    /// The daemon reads exactly these off each entry, once, and answers every
+    /// group's `matches_entry` from that.
+    pub fn fields(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for g in &self.groups {
-            for m in g.source.journal_matches() {
-                if !out.contains(&m) {
-                    out.push(m);
+            for (k, _) in &g.source.fields {
+                if !out.contains(k) {
+                    out.push(k.clone());
                 }
             }
         }
@@ -387,7 +400,6 @@ pub fn parse_file(name: &str, path: &Path, text: &str) -> Result<Group, Error> {
             ban,
             regex,
             source_text: r.regex,
-            file: path.to_path_buf(),
             index,
         });
     }

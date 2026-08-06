@@ -19,7 +19,8 @@ pub const SET_V4: &str = "v4";
 pub const SET_V6: &str = "v6";
 
 pub struct Nft<R: Runner> {
-    runner: R,
+    /// pub(crate) so integration-level tests can assert the exact command line.
+    pub(crate) runner: R,
     bin: PathBuf,
     /// Default set timeout; per-element timeouts override it per ban.
     expires: Duration,
