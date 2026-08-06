@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use crate::allow::AllowList;
-use crate::config::{Config, Escalate};
+use crate::allow::{AllowList, Cidr};
+use crate::config::{Config, Escalate, Subnet};
 use crate::duration;
 
 /// What the caller should do about a match.
@@ -23,8 +23,17 @@ pub enum Action {
     /// A rule-level `ban`: fires on every match, does not touch the score, and
     /// never counts as an offense.
     Throttle { ip: IpAddr, ttl: Duration },
-    /// The score crossed 1.0. `offense` is 1-based and drives the ladder.
-    Ban { ip: IpAddr, ttl: Duration, offense: u32 },
+    /// The score crossed 1.0.
+    Ban {
+        ip: IpAddr,
+        ttl: Duration,
+        /// This address's own ban count, 1-based.
+        offense: u32,
+        /// The prefix it was aggregated into, and how many bans its neighbours
+        /// had already earned. Both None when subnet penalties are off.
+        prefix: Option<Cidr>,
+        neighbours: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,20 +95,66 @@ impl Record {
     }
 }
 
+/// What a neighbourhood has earned so far.
+#[derive(Debug, Default)]
+struct SubnetRecord {
+    /// Total full bans issued to hosts in this prefix.
+    bans: u32,
+    /// End of the most recent of those, from which `forget` is measured.
+    last_ban_end: Option<Instant>,
+}
+
 pub struct Tracker {
     expires: Duration,
     escalate: Escalate,
+    subnet: Subnet,
     allow: AllowList,
     records: HashMap<IpAddr, Record>,
+    subnets: HashMap<Cidr, SubnetRecord>,
 }
 
 impl Tracker {
-    pub fn new(expires: Duration, escalate: Escalate, allow: AllowList) -> Tracker {
-        Tracker { expires, escalate, allow, records: HashMap::new() }
+    pub fn new(
+        expires: Duration,
+        escalate: Escalate,
+        subnet: Subnet,
+        allow: AllowList,
+    ) -> Tracker {
+        Tracker {
+            expires,
+            escalate,
+            subnet,
+            allow,
+            records: HashMap::new(),
+            subnets: HashMap::new(),
+        }
     }
 
     pub fn from_config(cfg: &Config) -> Tracker {
-        Tracker::new(cfg.expires, cfg.escalate.clone(), cfg.allow.clone())
+        Tracker::new(
+            cfg.expires,
+            cfg.escalate.clone(),
+            cfg.subnet.clone(),
+            cfg.allow.clone(),
+        )
+    }
+
+    /// The neighbourhood an address is aggregated into, if enabled for its family.
+    fn prefix_of(&self, ip: IpAddr) -> Option<Cidr> {
+        self.subnet.width(ip).map(|w| Cidr::containing(ip, w))
+    }
+
+    /// Bans earned by *other* hosts in this address's prefix.
+    ///
+    /// Subtracting the address's own bans is what stops a single persistent bot
+    /// from counting itself twice -- once through its own escalation ladder and
+    /// again as its own bad neighbour.
+    fn neighbours(&self, prefix: Option<Cidr>, own_offenses: u32) -> u32 {
+        let Some(p) = prefix else { return 0 };
+        self.subnets
+            .get(&p)
+            .map(|s| s.bans.saturating_sub(own_offenses))
+            .unwrap_or(0)
     }
 
     /// Score one rule match against `ip`.
@@ -114,6 +169,13 @@ impl Tracker {
             return Action::Ignore;
         }
 
+        let prefix = self.prefix_of(ip);
+
+        // Read the neighbourhood before taking the record mutably.
+        let own = self.records.get(&ip).map(|r| r.offenses).unwrap_or(0);
+        let neighbours = self.neighbours(prefix, own);
+        let scale = self.subnet.scale(neighbours);
+
         let rec = self.records.entry(ip).or_insert_with(|| Record::new(now));
         rec.refresh(now);
         rec.last_seen = now;
@@ -123,14 +185,32 @@ impl Tracker {
             return Action::Ignore;
         }
 
-        rec.score += score;
+        // A multiplier, not a head start: any multiple of zero activity is
+        // still zero, so a bad neighbourhood can never ban an address that has
+        // done nothing itself. It only gets there sooner.
+        rec.score += score * scale;
 
         if rec.score >= 1.0 {
             rec.offenses += 1;
-            let ttl = self.escalate.ttl(self.expires, rec.offenses);
+
+            // The ladder rung stacks the neighbourhood's bans onto the
+            // address's own, so block time grows exponentially with the
+            // penalties a prefix has accumulated: a first offense in a prefix
+            // that has already earned three bans starts at rung 4, not rung 1.
+            let rung = rec.offenses.saturating_add(neighbours);
+            let ttl = self.escalate.ttl(self.expires, rung);
+
             rec.ban = Some(ActiveBan { applied: ttl, started: now });
             rec.last_ban_end = Some(now + ttl);
-            return Action::Ban { ip, ttl, offense: rec.offenses };
+            let offense = rec.offenses;
+
+            if let Some(p) = prefix {
+                let s = self.subnets.entry(p).or_default();
+                s.bans += 1;
+                s.last_ban_end = Some(now + ttl);
+            }
+
+            return Action::Ban { ip, ttl, offense, prefix, neighbours };
         }
 
         match ban {
@@ -163,6 +243,15 @@ impl Tracker {
                 _ => false,
             }
         });
+
+        // A neighbourhood is forgotten on the same clock as a host, measured
+        // from the end of the last ban in it. Without this the counter would
+        // only ever climb, and a prefix that misbehaved once a year ago would
+        // keep penalising whoever moved in since.
+        self.subnets.retain(|_, s| match s.last_ban_end {
+            Some(end) => now < end + forget,
+            None => false,
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -190,11 +279,27 @@ impl Tracker {
                 }
                 _ => "watching".to_string(),
             };
+            let hood = match self.prefix_of(*ip) {
+                Some(p) => {
+                    let n = self.neighbours(Some(p), rec.offenses);
+                    format!(" {p} (+{n})")
+                }
+                None => String::new(),
+            };
             let _ = writeln!(
                 s,
-                "  {ip:<40} score {:<5.2} offenses {:<4} {state}",
+                "  {ip:<40} score {:<5.2} offenses {:<4} {state}{hood}",
                 rec.score, rec.offenses
             );
+        }
+
+        if !self.subnets.is_empty() {
+            let mut hoods: Vec<(&Cidr, &SubnetRecord)> = self.subnets.iter().collect();
+            hoods.sort_by_key(|(c, _)| c.to_string());
+            let _ = writeln!(s, "{} tracked subnet(s)", hoods.len());
+            for (p, rec) in hoods {
+                let _ = writeln!(s, "  {p:<40} bans {}", rec.bans);
+            }
         }
         s
     }
@@ -228,8 +333,17 @@ mod tests {
         }
     }
 
+    /// Subnet aggregation off: these cover host escalation on its own.
+    fn no_subnet() -> Subnet {
+        Subnet { v4: 0, v6: 0, multiplier: 0.0, max: 1.0 }
+    }
+
     fn tracker(factor: u32) -> Tracker {
-        Tracker::new(HOUR, esc(factor), AllowList::defaults())
+        Tracker::new(HOUR, esc(factor), no_subnet(), AllowList::defaults())
+    }
+
+    fn tracker_with(factor: u32, subnet: Subnet) -> Tracker {
+        Tracker::new(HOUR, esc(factor), subnet, AllowList::defaults())
     }
 
     fn secs(n: u64) -> Duration {
@@ -259,7 +373,7 @@ mod tests {
         }
         assert_eq!(
             t.observe(a, 0.25, None, t0),
-            Action::Ban { ip: a, ttl: HOUR, offense: 1 }
+            Action::Ban { ip: a, ttl: HOUR, offense: 1, prefix: None, neighbours: 0 }
         );
     }
 
@@ -399,7 +513,7 @@ mod tests {
             let offense = i as u32 + 1;
             assert_eq!(
                 t.observe(a, 1.0, None, now),
-                Action::Ban { ip: a, ttl: *expect, offense },
+                Action::Ban { ip: a, ttl: *expect, offense, prefix: None, neighbours: 0 },
                 "offense {offense}"
             );
             // Come back just after this ban's own expiry.
@@ -416,7 +530,7 @@ mod tests {
         for (i, expect) in [HOUR, secs(14400), secs(57600)].iter().enumerate() {
             assert_eq!(
                 t.observe(a, 1.0, None, now),
-                Action::Ban { ip: a, ttl: *expect, offense: i as u32 + 1 }
+                Action::Ban { ip: a, ttl: *expect, offense: i as u32 + 1, prefix: None, neighbours: 0 }
             );
             now += *expect + secs(1);
             t.prune(now);
@@ -431,7 +545,7 @@ mod tests {
         for offense in 1..=6 {
             assert_eq!(
                 t.observe(a, 1.0, None, now),
-                Action::Ban { ip: a, ttl: HOUR, offense }
+                Action::Ban { ip: a, ttl: HOUR, offense, prefix: None, neighbours: 0 }
             );
             now += HOUR + secs(1);
             t.prune(now);
@@ -485,7 +599,7 @@ mod tests {
     #[test]
     fn forget_is_measured_from_the_end_of_the_ban_not_the_start() {
         let escalate = Escalate { factor: 2, max: secs(7 * 86400), forget: secs(7 * 86400) };
-        let mut t = Tracker::new(secs(7 * 86400), escalate, AllowList::defaults());
+        let mut t = Tracker::new(secs(7 * 86400), escalate, no_subnet(), AllowList::defaults());
         let t0 = Instant::now();
         let a = ip("192.0.2.1");
 
@@ -501,7 +615,7 @@ mod tests {
     #[test]
     fn the_ladder_respects_its_ceiling() {
         let escalate = Escalate { factor: 2, max: secs(4 * 3600), forget: secs(86400) };
-        let mut t = Tracker::new(HOUR, escalate, AllowList::defaults());
+        let mut t = Tracker::new(HOUR, escalate, no_subnet(), AllowList::defaults());
         let mut now = Instant::now();
         let a = ip("192.0.2.1");
 
@@ -513,6 +627,272 @@ mod tests {
             now += expect + secs(1);
             t.prune(now);
         }
+    }
+
+    // --- per-subnet penalties ----------------------------------------------
+
+    fn hood() -> Subnet {
+        Subnet { v4: 24, v6: 64, multiplier: 0.5, max: 4.0 }
+    }
+
+    #[test]
+    fn a_clean_neighbourhood_changes_nothing() {
+        let mut t = tracker_with(2, hood());
+        let now = Instant::now();
+        let a = ip("203.0.113.5");
+        for _ in 0..3 {
+            assert_eq!(t.observe(a, 0.25, None, now), Action::Ignore);
+        }
+        match t.observe(a, 0.25, None, now) {
+            Action::Ban { ttl, offense, neighbours, prefix, .. } => {
+                assert_eq!(ttl, HOUR, "first offense, no neighbours: base ban");
+                assert_eq!(offense, 1);
+                assert_eq!(neighbours, 0);
+                assert_eq!(prefix.unwrap().to_string(), "203.0.113.0/24");
+            }
+            other => panic!("expected a ban, got {other:?}"),
+        }
+    }
+
+    /// The point of the feature: a *different* address in a prefix that has
+    /// already earned bans is banned harder on its own first offense.
+    #[test]
+    fn a_neighbour_of_offenders_is_banned_longer_on_its_first_offense() {
+        let mut t = tracker_with(2, hood());
+        let now = Instant::now();
+
+        // Three distinct hosts in 203.0.113.0/24 each earn a ban.
+        for host in ["203.0.113.1", "203.0.113.2", "203.0.113.3"] {
+            let a = ip(host);
+            for _ in 0..4 {
+                t.observe(a, 0.25, None, now);
+            }
+        }
+
+        // A fourth arrives. Its score is scaled by 1 + 3*0.5 = 2.5, so 0.25
+        // becomes 0.625 and two matches cross 1.0 instead of four.
+        let d = ip("203.0.113.4");
+        assert_eq!(t.observe(d, 0.25, None, now), Action::Ignore);
+        match t.observe(d, 0.25, None, now) {
+            Action::Ban { ttl, offense, neighbours, .. } => {
+                assert_eq!(offense, 1, "it is this address's first ban");
+                assert_eq!(neighbours, 3);
+                // rung = 1 own + 3 neighbours = 4 -> 1h * 2^3 = 8h
+                assert_eq!(ttl, secs(8 * 3600), "block time stacks exponentially");
+            }
+            other => panic!("expected a ban, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_different_subnet_is_unaffected() {
+        let mut t = tracker_with(2, hood());
+        let now = Instant::now();
+        for host in ["203.0.113.1", "203.0.113.2", "203.0.113.3"] {
+            let a = ip(host);
+            for _ in 0..4 {
+                t.observe(a, 0.25, None, now);
+            }
+        }
+
+        // Same /16, different /24: no penalty at all.
+        let far = ip("203.0.99.1");
+        for _ in 0..3 {
+            assert_eq!(t.observe(far, 0.25, None, now), Action::Ignore);
+        }
+        match t.observe(far, 0.25, None, now) {
+            Action::Ban { ttl, neighbours, .. } => {
+                assert_eq!(neighbours, 0);
+                assert_eq!(ttl, HOUR);
+            }
+            other => panic!("expected a ban, got {other:?}"),
+        }
+    }
+
+    /// One persistent bot must not count as its own bad neighbour: its repeat
+    /// bans already escalate through its own ladder, and counting them twice
+    /// would square the escalation.
+    #[test]
+    fn a_lone_repeat_offender_does_not_penalise_itself() {
+        let mut t = tracker_with(2, hood());
+        let mut now = Instant::now();
+        let a = ip("203.0.113.7");
+
+        for expect in [HOUR, secs(7200), secs(14400)] {
+            let mut banned = None;
+            for _ in 0..40 {
+                if let Action::Ban { ttl, offense, neighbours, .. } =
+                    t.observe(a, 0.25, None, now)
+                {
+                    banned = Some((ttl, offense, neighbours));
+                    break;
+                }
+            }
+            let (ttl, _, neighbours) = banned.expect("should ban");
+            assert_eq!(neighbours, 0, "it is its own only offender");
+            assert_eq!(ttl, expect, "plain host escalation, not squared");
+            now += ttl + secs(1);
+            t.prune(now);
+        }
+    }
+
+    /// v6 is the case per-address tracking cannot handle: a /64 holds 2^64
+    /// addresses, so every one an attacker rotates to looks brand new.
+    #[test]
+    fn v6_aggregates_by_64_so_rotation_does_not_reset_the_penalty() {
+        let mut t = tracker_with(2, hood());
+        let now = Instant::now();
+
+        for host in ["2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2::3"] {
+            let a = ip(host);
+            for _ in 0..4 {
+                t.observe(a, 0.25, None, now);
+            }
+        }
+
+        // A brand-new address in the same /64.
+        let fresh = ip("2001:db8:1:2:dead:beef:cafe:1");
+        let mut got = None;
+        for _ in 0..10 {
+            if let Action::Ban { ttl, neighbours, prefix, .. } =
+                t.observe(fresh, 0.25, None, now)
+            {
+                got = Some((ttl, neighbours, prefix));
+                break;
+            }
+        }
+        let (ttl, neighbours, prefix) = got.expect("should ban");
+        assert_eq!(neighbours, 3);
+        assert_eq!(prefix.unwrap().to_string(), "2001:db8:1:2::/64");
+        assert_eq!(ttl, secs(8 * 3600));
+
+        // A different /64 from the same /48 is a different neighbourhood.
+        let other = ip("2001:db8:1:9::1");
+        for _ in 0..3 {
+            assert_eq!(t.observe(other, 0.25, None, now), Action::Ignore);
+        }
+    }
+
+    /// The safety property, and the reason this is a multiplier rather than a
+    /// starting score: any multiple of no activity is still no activity.
+    #[test]
+    fn neighbours_alone_never_ban_anybody() {
+        let mut t = tracker_with(2, hood());
+        let now = Instant::now();
+        for host in ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"] {
+            let a = ip(host);
+            for _ in 0..4 {
+                t.observe(a, 0.25, None, now);
+            }
+        }
+        // An address in the worst neighbourhood on the host, which has done
+        // nothing: it has no record, and no amount of pruning invents one.
+        let innocent = ip("203.0.113.200");
+        assert_eq!(t.score_of(innocent), 0.0);
+        assert_eq!(t.offenses_of(innocent), 0);
+        t.prune(now);
+        assert_eq!(t.offenses_of(innocent), 0);
+    }
+
+    #[test]
+    fn the_multiplier_is_capped() {
+        let subnet = Subnet { v4: 24, v6: 64, multiplier: 0.5, max: 2.0 };
+        assert_eq!(subnet.scale(0), 1.0);
+        assert_eq!(subnet.scale(1), 1.5);
+        assert_eq!(subnet.scale(2), 2.0);
+        assert_eq!(subnet.scale(100), 2.0, "capped");
+    }
+
+    #[test]
+    fn width_zero_disables_a_family() {
+        let s = Subnet { v4: 0, v6: 64, multiplier: 0.5, max: 4.0 };
+        assert_eq!(s.width(ip("203.0.113.1")), None);
+        assert_eq!(s.width(ip("2001:db8::1")), Some(64));
+    }
+
+    #[test]
+    fn disabling_subnets_reproduces_plain_host_escalation() {
+        let mut t = tracker_with(2, no_subnet());
+        let now = Instant::now();
+        for host in ["203.0.113.1", "203.0.113.2", "203.0.113.3"] {
+            let a = ip(host);
+            for _ in 0..4 {
+                t.observe(a, 0.25, None, now);
+            }
+        }
+        let d = ip("203.0.113.4");
+        for _ in 0..3 {
+            assert_eq!(t.observe(d, 0.25, None, now), Action::Ignore);
+        }
+        match t.observe(d, 0.25, None, now) {
+            Action::Ban { ttl, neighbours, prefix, .. } => {
+                assert_eq!(ttl, HOUR);
+                assert_eq!(neighbours, 0);
+                assert_eq!(prefix, None);
+            }
+            other => panic!("expected a ban, got {other:?}"),
+        }
+    }
+
+    /// A neighbourhood is forgotten on the same clock as a host, or the counter
+    /// would only ever climb and a prefix that misbehaved once would penalise
+    /// whoever moved in years later.
+    #[test]
+    fn subnet_history_is_forgotten_too() {
+        let escalate = Escalate { factor: 2, max: secs(7 * 86400), forget: secs(86400) };
+        let mut t = Tracker::new(HOUR, escalate, hood(), AllowList::defaults());
+        let t0 = Instant::now();
+
+        for host in ["203.0.113.1", "203.0.113.2"] {
+            let a = ip(host);
+            for _ in 0..4 {
+                t.observe(a, 0.25, None, t0);
+            }
+        }
+        assert_eq!(t.subnets.len(), 1);
+
+        // Ban ends at t0+1h (offense 1) and t0+2h (rung 2 for the second host);
+        // a day past the later of those, the neighbourhood is clean again.
+        t.prune(t0 + secs(2 * 3600) + secs(86400) + secs(1));
+        assert!(t.subnets.is_empty(), "the prefix should have been forgotten");
+
+        let fresh = ip("203.0.113.9");
+        let now = t0 + secs(2 * 3600) + secs(86400) + secs(2);
+        for _ in 0..3 {
+            assert_eq!(t.observe(fresh, 0.25, None, now), Action::Ignore);
+        }
+        match t.observe(fresh, 0.25, None, now) {
+            Action::Ban { ttl, neighbours, .. } => {
+                assert_eq!(neighbours, 0, "history was forgotten");
+                assert_eq!(ttl, HOUR);
+            }
+            other => panic!("expected a ban, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn allowlisted_addresses_never_join_a_neighbourhood() {
+        let mut t = tracker_with(2, hood());
+        let now = Instant::now();
+        for _ in 0..50 {
+            t.observe(ip("10.1.2.3"), 1.0, None, now);
+        }
+        assert!(t.subnets.is_empty(), "an exempt address must not stain its /24");
+    }
+
+    #[test]
+    fn dump_reports_the_neighbourhood() {
+        let mut t = tracker_with(2, hood());
+        let now = Instant::now();
+        for host in ["203.0.113.1", "203.0.113.2"] {
+            let a = ip(host);
+            for _ in 0..4 {
+                t.observe(a, 0.25, None, now);
+            }
+        }
+        let s = t.dump(now);
+        assert!(s.contains("203.0.113.0/24"), "{s}");
+        assert!(s.contains("tracked subnet"), "{s}");
     }
 
     // --- pruning ------------------------------------------------------------

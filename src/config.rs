@@ -113,6 +113,60 @@ impl Escalate {
     }
 }
 
+/// Guilt by neighbourhood.
+///
+/// Abuse clusters: a host that starts probing from a prefix which has already
+/// produced bans is very rarely a coincidence. Each prior ban in the prefix
+/// both scales a member's score and adds a rung to its ban-length ladder, so
+/// block time grows exponentially as penalties stack up in a neighbourhood.
+///
+/// The safety property is structural rather than a cap: the penalty is a
+/// *multiplier*, and any multiple of zero activity is still zero. flagger can
+/// never ban an address that has done nothing itself, however bad its
+/// neighbours are.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subnet {
+    /// IPv4 aggregation width. 0 disables it for v4.
+    pub v4: u8,
+    /// IPv6 aggregation width. 0 disables it for v6.
+    ///
+    /// /64 by default because that is the standard single allocation: one
+    /// customer, often one machine. Per-address tracking is close to useless
+    /// against v6, where an attacker holding a /64 has 2^64 addresses to rotate
+    /// through and every one of them looks brand new.
+    pub v6: u8,
+    /// Score gain per ban already issued to a *neighbour* in the prefix, so
+    /// score becomes `score * (1 + neighbours * multiplier)`.
+    pub multiplier: f32,
+    /// Ceiling on that multiplier.
+    pub max: f32,
+}
+
+impl Default for Subnet {
+    fn default() -> Self {
+        Subnet { v4: 24, v6: 64, multiplier: 0.5, max: 4.0 }
+    }
+}
+
+impl Subnet {
+    /// The aggregation width for an address's family, or None when disabled.
+    pub fn width(&self, ip: std::net::IpAddr) -> Option<u8> {
+        let w = match ip {
+            std::net::IpAddr::V4(_) => self.v4,
+            std::net::IpAddr::V6(_) => self.v6,
+        };
+        (w > 0).then_some(w)
+    }
+
+    /// `1 + neighbours * multiplier`, capped at `max`.
+    pub fn scale(&self, neighbours: u32) -> f32 {
+        if neighbours == 0 || self.multiplier <= 0.0 {
+            return 1.0;
+        }
+        (1.0 + neighbours as f32 * self.multiplier).min(self.max)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub nft: PathBuf,
@@ -132,6 +186,7 @@ pub struct Config {
     pub manage_rules: bool,
     pub allow: AllowList,
     pub escalate: Escalate,
+    pub subnet: Subnet,
     pub paths: Paths,
     /// Where this came from, or the default path if no file was present.
     pub source: PathBuf,
@@ -150,6 +205,7 @@ impl Default for Config {
                 max: Duration::from_secs(7 * 86400),
                 forget: Duration::from_secs(7 * 86400),
             },
+            subnet: Subnet::default(),
             paths: Paths::default(),
             source: PathBuf::from(crate::args::DEFAULT_CONFIG),
             from_file: false,
@@ -186,6 +242,15 @@ struct RawEscalate {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+struct RawSubnet {
+    v4: Option<u8>,
+    v6: Option<u8>,
+    multiplier: Option<f32>,
+    max: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct RawPaths {
     nft: Option<PathBuf>,
 }
@@ -198,6 +263,7 @@ struct Raw {
     manage_rules: Option<bool>,
     allow: Option<Vec<String>>,
     escalate: Option<RawEscalate>,
+    subnet: Option<RawSubnet>,
     paths: Option<RawPaths>,
 }
 
@@ -259,6 +325,14 @@ impl Config {
             },
         };
 
+        let rs = raw.subnet.unwrap_or_default();
+        let subnet = Subnet {
+            v4: rs.v4.unwrap_or(d.subnet.v4),
+            v6: rs.v6.unwrap_or(d.subnet.v6),
+            multiplier: rs.multiplier.unwrap_or(d.subnet.multiplier),
+            max: rs.max.unwrap_or(d.subnet.max),
+        };
+
         let rp = raw.paths.unwrap_or_default();
         let paths = Paths { nft: rp.nft.unwrap_or(d.paths.nft) };
 
@@ -268,6 +342,7 @@ impl Config {
             manage_rules: raw.manage_rules.unwrap_or(d.manage_rules),
             allow,
             escalate,
+            subnet,
             paths,
             source: path.to_path_buf(),
             from_file: true,
@@ -292,6 +367,23 @@ impl Config {
                 "escalate.max ({}) is shorter than expires ({})",
                 duration::format(self.escalate.max),
                 duration::format(self.expires)
+            )));
+        }
+        if self.subnet.v4 > 32 {
+            return Err(bad(format!("subnet.v4 must be 0..=32, got {}", self.subnet.v4)));
+        }
+        if self.subnet.v6 > 128 {
+            return Err(bad(format!("subnet.v6 must be 0..=128, got {}", self.subnet.v6)));
+        }
+        if !self.subnet.multiplier.is_finite() || self.subnet.multiplier < 0.0 {
+            return Err(bad("subnet.multiplier must be zero or greater".into()));
+        }
+        if !self.subnet.max.is_finite() || self.subnet.max < 1.0 {
+            // Below 1.0 it would *shrink* scores, which is never what anyone
+            // means by a penalty ceiling.
+            return Err(bad(format!(
+                "subnet.max must be at least 1.0 (1.0 disables scaling), got {}",
+                self.subnet.max
             )));
         }
         if self.allow.is_empty() {
@@ -334,6 +426,30 @@ impl Config {
                 duration::format(self.escalate.forget)
             ));
             s.push_str(&format!("                bans: {} ...\n", ladder.join(" ")));
+        }
+
+        let v4 = if self.subnet.v4 > 0 {
+            format!("/{}", self.subnet.v4)
+        } else {
+            "off".to_string()
+        };
+        let v6 = if self.subnet.v6 > 0 {
+            format!("/{}", self.subnet.v6)
+        } else {
+            "off".to_string()
+        };
+        s.push_str(&format!(
+            "  subnet        v4 {v4}, v6 {v6}, multiplier {} (max {})\n",
+            self.subnet.multiplier, self.subnet.max
+        ));
+        if self.subnet.v4 > 0 || self.subnet.v6 > 0 {
+            // Spell out what a neighbourhood actually costs, since the rung
+            // arithmetic is the least obvious part of the policy.
+            let with3 = self.escalate.ttl(self.expires, 4);
+            s.push_str(&format!(
+                "                a first offense next to 3 banned neighbours: {}\n",
+                duration::format(with3)
+            ));
         }
 
         let n = self.allow.len();
@@ -524,6 +640,12 @@ factor = 2
 max    = "7d"
 forget = "7d"
 
+[subnet]
+v4         = 24
+v6         = 64
+multiplier = 0.5
+max        = 4.0
+
 [paths]
 nft = "/usr/sbin/nft"
 "#);
@@ -532,6 +654,7 @@ nft = "/usr/sbin/nft"
         assert!(c.manage_rules, "manage_rules must not be swallowed by [escalate]");
         assert_eq!(c.allow.len(), 5, "allow must not be swallowed by [escalate]");
         assert_eq!(c.escalate, Config::default().escalate);
+        assert_eq!(c.subnet, Subnet::default());
         assert_eq!(c.paths, Paths::default());
     }
 

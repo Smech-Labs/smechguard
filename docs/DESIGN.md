@@ -156,6 +156,14 @@ factor = 2      # each further ban is this many times the last. 1 disables.
 max    = "7d"   # ceiling on an escalated ban.
 forget = "7d"   # quiet time after a ban ends before the history is dropped.
 
+# Offenders are aggregated by neighbourhood, and bans already earned in a
+# prefix both scale a member's score and stack onto its ban-length ladder.
+[subnet]
+v4         = 24    # 0 disables aggregation for v4
+v6         = 64    # a /64 is one allocation; v6 needs this more than v4 does
+multiplier = 0.5   # score * (1 + neighbours * multiplier)
+max        = 4.0   # ceiling on that multiplier
+
 [paths]
 nft = "/usr/sbin/nft"
 ```
@@ -343,6 +351,53 @@ profile for ordinary noise is what it always was.
 Measuring from the start would mean a 7d ban with a 7d `forget` drops the history
 at the exact moment the ban lapses, and the ladder would reset for an offender
 who had just served the longest ban flagger can issue.
+
+#### Stacking penalties across a neighbourhood
+
+Abuse clusters. An address that starts probing from a prefix which has already
+produced bans is very rarely a coincidence, so flagger aggregates offenders into
+neighbourhoods -- IPv4 `/24`, IPv6 `/64`, both configurable, `0` disables a
+family -- and keeps one counter per prefix: the total bans issued to hosts in it.
+
+For a given address, `neighbours = prefix.bans - own.offenses`. Subtracting its
+own bans is what stops a single persistent bot counting itself twice, once
+through its own ladder and again as its own bad neighbour.
+
+That number does two things:
+
+- **Scales the score**: `score * (1 + neighbours * multiplier)`, capped at
+  `subnet.max`. An address in a hot prefix reaches the threshold sooner.
+- **Stacks the ladder**: the rung becomes `own.offenses + neighbours`. A *first*
+  offense in a prefix that has already earned three bans is rung 4, so with the
+  default factor it is banned for 8h rather than 1h.
+
+Measured end to end, four hosts appearing in one `/24` in turn:
+
+```
+banned 203.0.113.11 for 1h (offense 1)
+banned 203.0.113.12 for 2h (offense 1, +1 in 203.0.113.0/24)
+banned 203.0.113.13 for 4h (offense 1, +2 in 203.0.113.0/24)
+banned 203.0.113.99 for 8h (offense 1, +3 in 203.0.113.0/24)
+banned 198.51.100.7 for 1h (offense 1)
+```
+
+**Why a multiplier and not a starting score.** The safety property is structural
+rather than a cap: any multiple of zero activity is still zero. flagger can never
+ban an address that has done nothing itself, however bad its neighbours are. A
+head-start score would need `max < 1.0` enforced in config validation to get the
+same guarantee, and would lose it the moment someone raised the number.
+
+**Why not ban the prefix outright.** It is the obvious next step and it is
+deliberately not taken: a v4 `/24` can be a whole campus behind one NAT, and
+banning it turns a login-noise reducer into an outage. The cost is that a
+rotating IPv6 `/64` is only slowed, not stopped -- each fresh address is scaled
+hard and banned long, but it still has to act before anything happens to it.
+
+Neighbourhood history expires on the same `forget` clock as a host, measured from
+the end of the last ban in the prefix. Without that the counter would only climb,
+and a prefix that misbehaved once would keep penalising whoever moved in later.
+An allowlisted address never joins a neighbourhood at all, so an exempt host
+cannot stain its own `/24`.
 
 Two deliberate exclusions:
 

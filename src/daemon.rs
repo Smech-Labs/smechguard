@@ -98,17 +98,25 @@ impl<B: Backend> Daemon<B> {
                     logerr_exit(&format!("backend permanently failed: {e}"));
                 }
             }
-            Action::Ban { ip, ttl, offense } => {
+            Action::Ban { ip, ttl, offense, prefix, neighbours } => {
                 self.bans += 1;
                 let ttl_s = duration::format(ttl);
+                // Naming the neighbourhood is the difference between "why was
+                // this banned for 8 hours on its first offense" and an answer.
+                let why = match prefix {
+                    Some(p) if neighbours > 0 => {
+                        format!(" (offense {offense}, +{neighbours} in {p})")
+                    }
+                    _ => format!(" (offense {offense})"),
+                };
                 if self.dry_run {
-                    lognotice!("would ban {ip} for {ttl_s} (offense {offense})");
+                    lognotice!("would ban {ip} for {ttl_s}{why}");
                     return;
                 }
                 if let Err(e) = backend::block_with_retry(&mut self.backend, ip, ttl) {
                     logerr_exit(&format!("backend permanently failed: {e}"));
                 }
-                lognotice!("banned {ip} for {ttl_s} (offense {offense})");
+                lognotice!("banned {ip} for {ttl_s}{why}");
             }
         }
     }

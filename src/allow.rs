@@ -53,7 +53,7 @@ const fn mask6(prefix: u8) -> u128 {
     if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Cidr {
     /// Already masked, so `Display` shows what the entry actually means.
     net: IpAddr,
@@ -61,6 +61,30 @@ pub struct Cidr {
 }
 
 impl Cidr {
+    /// The network of the given length that contains `ip`.
+    ///
+    /// Used to aggregate offenders by neighbourhood. `prefix` is clamped to the
+    /// family's width, so a v4 address asked for a /64 yields its /32 rather
+    /// than an invalid network.
+    pub fn containing(ip: IpAddr, prefix: u8) -> Cidr {
+        match normalize(ip) {
+            IpAddr::V4(v4) => {
+                let prefix = prefix.min(32);
+                Cidr {
+                    net: IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask4(prefix))),
+                    prefix,
+                }
+            }
+            IpAddr::V6(v6) => {
+                let prefix = prefix.min(128);
+                Cidr {
+                    net: IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask6(prefix))),
+                    prefix,
+                }
+            }
+        }
+    }
+
     /// Parse `10.0.0.0/8`, `::1/128`, or a bare address (an implicit /32 or
     /// /128). Host bits below the prefix are masked off rather than rejected --
     /// `192.168.1.0/16` becomes `192.168.0.0/16`, which `--check` prints back so
@@ -303,6 +327,41 @@ mod tests {
         for s in ["8.8.8.8", "172.32.0.1", "2001:db8::1"] {
             assert!(!a.contains(ip(s)), "{s} should not be allowlisted");
         }
+    }
+
+    #[test]
+    fn containing_aggregates_by_neighbourhood() {
+        let a = Cidr::containing(ip("203.0.113.44"), 24);
+        assert_eq!(a.to_string(), "203.0.113.0/24");
+        // Two hosts in the same /24 must land on the same key.
+        assert_eq!(a, Cidr::containing(ip("203.0.113.99"), 24));
+        assert_ne!(a, Cidr::containing(ip("203.0.114.1"), 24));
+    }
+
+    #[test]
+    fn containing_handles_v6_and_mapped_v4() {
+        let a = Cidr::containing(ip("2001:db8:1234:5678::1"), 64);
+        assert_eq!(a.to_string(), "2001:db8:1234:5678::/64");
+        assert_eq!(a, Cidr::containing(ip("2001:db8:1234:5678:ffff::9"), 64));
+        assert_ne!(a, Cidr::containing(ip("2001:db8:1234:9999::1"), 64));
+
+        // A mapped v4 aggregates with its v4 neighbours, not into a v6 /64.
+        assert_eq!(
+            Cidr::containing(ip("::ffff:203.0.113.44"), 24),
+            Cidr::containing(ip("203.0.113.9"), 24)
+        );
+    }
+
+    /// A v4 address asked for a v6-sized prefix must not produce nonsense.
+    #[test]
+    fn containing_clamps_the_prefix_to_the_family() {
+        let c = Cidr::containing(ip("203.0.113.44"), 64);
+        assert_eq!(c.to_string(), "203.0.113.44/32");
+    }
+
+    #[test]
+    fn containing_with_a_zero_prefix_is_the_whole_family() {
+        assert_eq!(Cidr::containing(ip("203.0.113.44"), 0).to_string(), "0.0.0.0/0");
     }
 
     #[test]
