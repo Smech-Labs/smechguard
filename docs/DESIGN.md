@@ -134,9 +134,6 @@ Two files, both TOML, both optional. Built-in defaults run a working sshd setup.
 # Score/record lifetime, and the ban duration for a score-triggered ban.
 expires = "1h"
 
-# auto | nft | firewall-cmd | iptables
-backend = "auto"
-
 # auto | true | false. auto probes /proc/sys/net/ipv6, as tallow does.
 ipv6 = "auto"
 
@@ -160,11 +157,7 @@ max    = "7d"   # ceiling on an escalated ban.
 forget = "7d"   # quiet time after a ban ends before the history is dropped.
 
 [paths]
-nft          = "/usr/sbin/nft"
-ipset        = "/usr/sbin/ipset"
-iptables     = "/usr/sbin/iptables"
-ip6tables    = "/usr/sbin/ip6tables"
-firewall-cmd = "/usr/sbin/firewall-cmd"
+nft = "/usr/sbin/nft"
 ```
 
 Every scalar key is top-level and every table header comes last, because TOML
@@ -177,7 +170,8 @@ Changes from `tallow.conf`:
 - `nocreate = 1` becomes `manage_rules = false`. Positive sense; no double
   negative in the common path.
 - `ipt_path` / `fwcmd_path` / `nft_path` were directories with the binary name
-  appended in C. `[paths]` names full binaries. More typing, no guessing.
+  appended in C. `[paths]` names the full binary. More typing, no guessing.
+- There is no `backend` key: nft is the only backend (section 5.5).
 - `whitelist=` repeated N times becomes one `allow` array of CIDRs.
 - Durations are strings: `"30s"`, `"15m"`, `"1h"`, `"2h30m"`. A bare integer is
   accepted and read as seconds, so `expires = 3600` still works.
@@ -276,10 +270,8 @@ src/
     mod.rs         safe Iterator over matching entries
     sys.rs         the unsafe extern "C" block, ~10 fns
   backend/
-    mod.rs         trait Backend
-    nft.rs
-    firewalld.rs
-    iptables.rs
+    mod.rs         trait Backend, the Runner seam, the retry wrapper
+    nft.rs         the only backend
   notify.rs        sd_notify READY/WATCHDOG, a datagram write, no crate
 ```
 
@@ -427,31 +419,62 @@ pub trait Backend {
 ```
 
 One `block`, not tallow's `block`/`block6` pair -- `IpAddr` already carries the
-family, so the v4/v6 split moves inside each impl where it belongs.
+family, so the v4/v6 split moves inside the impl where it belongs.
 
-Probe order is unchanged: nft, then firewall-cmd, then iptables as the
-always-succeeds fallback. An explicit `backend =` in the config skips probing.
+**nft is the only backend.** tallow carried three and probed nft -> firewall-cmd
+-> iptables, but firewalld has used the nftables backend by default for years,
+so on a current host the other two are code paths that mostly do not get taken.
+Dropping them removes the probe ladder, the `ipset` dependency, and the
+`fwcmd_path`/`ipt_path` config keys in one go. There is therefore no `backend`
+key: a setting with exactly one legal value is a knob that does nothing. It
+comes back if a second backend ever does. A host without a working `nft` is a
+startup failure rather than a silent fallback to iptables -- which is the honest
+outcome, since the fallback was the least tested path in tallow.
 
-Every invocation is `Command::new(bin).args([...])` -- an argv exec, no shell,
-ever. tallow already does this for `block` via `run_cmd()`, but still uses
-`system()` for setup and teardown. In flagger, `nft` setup becomes a single
-process fed a batch script on stdin:
+The trait stays despite having one implementor, because two things need the
+seam: the retry wrapper, and `Runner`.
+
+`Runner` is what makes a root-only component testable. A backend never calls
+`Command` directly; it calls `Runner::run(bin, args, stdin)`. `Exec` executes,
+and the test `Recorder` records. So the exact nft command line is asserted in
+`cargo test` with no root, no nft installed, and no risk to the host's firewall:
+
+```rust
+n.block(ip("192.0.2.1"), Duration::from_secs(7200))?;
+assert_eq!(n.runner.args_of(0),
+    "add element inet flagger v4 { 192.0.2.1 timeout 7200s }");
+```
+
+Every invocation is an argv exec, never a shell. tallow already does this for
+`block` via `run_cmd()`, but still uses `system()` for setup and teardown, which
+is why `nft_setup()` is full of `\\;`. Setup is one process fed a batch on stdin:
 
 ```
 add table inet flagger
+add set inet flagger v4 { type ipv4_addr; flags timeout; timeout 3600s; }
+add set inet flagger v6 { type ipv6_addr; flags timeout; timeout 3600s; }
 add chain inet flagger input { type filter hook input priority filter; policy accept; }
-add set inet flagger v4 { type ipv4_addr; flags timeout; timeout 1h; }
+flush chain inet flagger input
 add rule inet flagger input ip saddr @v4 drop
-add set inet flagger v6 { type ipv6_addr; flags timeout; timeout 1h; }
 add rule inet flagger input ip6 saddr @v6 drop
 ```
 
-One `nft -f -` instead of five `system()` calls, and every `\\;` escape in
-`tallow.c` disappears because no shell is involved. Teardown stays the one-liner
-it already is: `nft delete table inet flagger`.
+That has three properties tallow's five `system()` calls did not. nft applies a
+batch as a transaction, so a half-built ruleset is not a state flagger can be
+left in. No shell is involved, so the escaping is gone. And `flush chain` makes
+it idempotent -- tallow's plain `add rule` stacked another copy of both drop
+rules onto the chain on every restart.
 
-The self-heal retry from `block.c` moves into a small wrapper around `block` so
-each impl stays dumb.
+The sets are deliberately never flushed: their elements *are* the live bans and
+they carry their own timeouts, so an unclean restart leaves existing bans in
+force. Only the chain is rebuilt.
+
+Teardown stays the one-liner it already is: `nft delete table inet flagger`.
+
+The self-heal retry from `block.c` is a wrapper around `block` rather than
+anything the impl knows about: on failure, teardown -> setup -> retry, three
+times, then give up. It is what recovers when someone flushes the ruleset out
+from under the daemon.
 
 ### 5.6 Process integration
 
@@ -545,8 +568,8 @@ Each step builds, tests, and is independently reviewable.
    so port all three shipped rule files as fixtures and assert they compile.
 5. **`tracker.rs`.** The policy core and its tests. Port the scoring cases from
    `tallow/tests/` plus the half-life prune case, which the C has no test for.
-6. **`backend/`.** nft first, with a `Backend` impl that records commands instead
-   of running them for tests. Then firewalld, then iptables.
+6. **`backend/`.** nft only, behind the `Runner` seam so the exact command
+   lines are asserted without root or a firewall.
 7. **`journal/`.** The FFI, the safe wrapper, rotation and dedup handling.
 8. **`main.rs`.** Wire it together, signals, `notify.rs`, the loop.
 9. **Packaging.** Unit file, man pages, install rules, `--dry-run` soak against a

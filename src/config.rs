@@ -42,34 +42,27 @@ impl fmt::Display for Error {
 
 impl StdError for Error {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BackendChoice {
-    /// Probe nft, then firewall-cmd, then iptables -- tallow's order.
-    Auto,
-    Nft,
-    FirewallCmd,
-    Iptables,
-}
-
-impl fmt::Display for BackendChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The spelling the config file uses, so --check output can be pasted back.
-        f.write_str(match self {
-            BackendChoice::Auto => "auto",
-            BackendChoice::Nft => "nft",
-            BackendChoice::FirewallCmd => "firewall-cmd",
-            BackendChoice::Iptables => "iptables",
-        })
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv6 {
     /// Probe /proc/sys/net/ipv6, as tallow does.
     Auto,
     On,
     Off,
+}
+
+impl Ipv6 {
+    /// Whether to create the v6 set and score v6 addresses.
+    ///
+    /// `Auto` probes /proc/sys/net/ipv6 exactly as tallow's `access(..., R_OK |
+    /// X_OK)` did. Note that tallow tracked and logged v6 addresses even with v6
+    /// disabled, and only skipped the actual block; flagger does the same.
+    pub fn resolve(self) -> bool {
+        match self {
+            Ipv6::On => true,
+            Ipv6::Off => false,
+            Ipv6::Auto => Path::new("/proc/sys/net/ipv6").is_dir(),
+        }
+    }
 }
 
 impl fmt::Display for Ipv6 {
@@ -123,21 +116,11 @@ impl Escalate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub nft: PathBuf,
-    pub ipset: PathBuf,
-    pub iptables: PathBuf,
-    pub ip6tables: PathBuf,
-    pub firewall_cmd: PathBuf,
 }
 
 impl Default for Paths {
     fn default() -> Self {
-        Paths {
-            nft: "/usr/sbin/nft".into(),
-            ipset: "/usr/sbin/ipset".into(),
-            iptables: "/usr/sbin/iptables".into(),
-            ip6tables: "/usr/sbin/ip6tables".into(),
-            firewall_cmd: "/usr/sbin/firewall-cmd".into(),
-        }
+        Paths { nft: "/usr/sbin/nft".into() }
     }
 }
 
@@ -145,7 +128,6 @@ impl Default for Paths {
 pub struct Config {
     /// Score-record lifetime, and the ban length for a first offense.
     pub expires: Duration,
-    pub backend: BackendChoice,
     pub ipv6: Ipv6,
     pub manage_rules: bool,
     pub allow: AllowList,
@@ -160,7 +142,6 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             expires: Duration::from_secs(3600),
-            backend: BackendChoice::Auto,
             ipv6: Ipv6::Auto,
             manage_rules: true,
             allow: AllowList::defaults(),
@@ -207,18 +188,12 @@ struct RawEscalate {
 #[serde(deny_unknown_fields)]
 struct RawPaths {
     nft: Option<PathBuf>,
-    ipset: Option<PathBuf>,
-    iptables: Option<PathBuf>,
-    ip6tables: Option<PathBuf>,
-    #[serde(rename = "firewall-cmd")]
-    firewall_cmd: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Raw {
     expires: Option<duration::Spec>,
-    backend: Option<BackendChoice>,
     ipv6: Option<RawIpv6>,
     manage_rules: Option<bool>,
     allow: Option<Vec<String>>,
@@ -285,17 +260,10 @@ impl Config {
         };
 
         let rp = raw.paths.unwrap_or_default();
-        let paths = Paths {
-            nft: rp.nft.unwrap_or(d.paths.nft),
-            ipset: rp.ipset.unwrap_or(d.paths.ipset),
-            iptables: rp.iptables.unwrap_or(d.paths.iptables),
-            ip6tables: rp.ip6tables.unwrap_or(d.paths.ip6tables),
-            firewall_cmd: rp.firewall_cmd.unwrap_or(d.paths.firewall_cmd),
-        };
+        let paths = Paths { nft: rp.nft.unwrap_or(d.paths.nft) };
 
         let cfg = Config {
             expires,
-            backend: raw.backend.unwrap_or(d.backend),
             ipv6,
             manage_rules: raw.manage_rules.unwrap_or(d.manage_rules),
             allow,
@@ -341,8 +309,13 @@ impl Config {
         let origin = if self.from_file { "" } else { " (absent, using defaults)" };
         s.push_str(&format!("config: {}{}\n", self.source.display(), origin));
         s.push_str(&format!("  expires       {}\n", duration::format(self.expires)));
-        s.push_str(&format!("  backend       {}\n", self.backend));
-        s.push_str(&format!("  ipv6          {}\n", self.ipv6));
+        // Resolve it here too: "auto" on its own does not tell an admin whether
+        // this host will get a v6 set, and that is the thing they want to know.
+        let v6 = if self.ipv6.resolve() { "yes" } else { "no" };
+        s.push_str(&format!(
+            "  ipv6          {} (blocking v6 here: {v6})\n",
+            self.ipv6
+        ));
         s.push_str(&format!("  manage_rules  {}\n", self.manage_rules));
 
         if self.escalate.factor <= 1 {
@@ -392,7 +365,6 @@ mod tests {
         let c = ok("");
         let d = Config::default();
         assert_eq!(c.expires, d.expires);
-        assert_eq!(c.backend, BackendChoice::Auto);
         assert_eq!(c.ipv6, Ipv6::Auto);
         assert!(c.manage_rules);
         assert_eq!(c.escalate, d.escalate);
@@ -423,14 +395,13 @@ mod tests {
         assert!(e.contains("ipv6"), "{e}");
     }
 
+    /// nft is the only backend, so there is no key to choose one with. When a
+    /// second lands the key comes back; until then it must not silently accept
+    /// a value it would ignore.
     #[test]
-    fn backend_names_are_kebab_case() {
-        assert_eq!(ok(r#"backend = "nft""#).backend, BackendChoice::Nft);
-        assert_eq!(
-            ok(r#"backend = "firewall-cmd""#).backend,
-            BackendChoice::FirewallCmd
-        );
-        assert!(parse(r#"backend = "pf""#).is_err());
+    fn there_is_no_backend_key() {
+        let e = parse(r#"backend = "iptables""#).unwrap_err().to_string();
+        assert!(e.contains("backend"), "{e}");
     }
 
     /// The failure mode tallow had: a typo is silently ignored forever.
@@ -455,16 +426,11 @@ mod tests {
     }
 
     #[test]
-    fn paths_table_and_the_dashed_key() {
-        let c = ok(r#"
-[paths]
-nft = "/sbin/nft"
-firewall-cmd = "/opt/bin/firewall-cmd"
-"#);
+    fn paths_table() {
+        let c = ok("[paths]\nnft = \"/sbin/nft\"\n");
         assert_eq!(c.paths.nft, PathBuf::from("/sbin/nft"));
-        assert_eq!(c.paths.firewall_cmd, PathBuf::from("/opt/bin/firewall-cmd"));
-        // Untouched keys keep their defaults.
-        assert_eq!(c.paths.ipset, Paths::default().ipset);
+        // The binaries the dropped backends needed are no longer settable.
+        assert!(parse("[paths]\nipset = \"/sbin/ipset\"\n").is_err());
     }
 
     #[test]
@@ -543,7 +509,6 @@ max = "30m""#)
     fn the_documented_example_parses_to_the_documented_values() {
         let c = ok(r#"
 expires = "1h"
-backend = "auto"
 ipv6 = "auto"
 manage_rules = true
 allow = [
@@ -560,14 +525,9 @@ max    = "7d"
 forget = "7d"
 
 [paths]
-nft          = "/usr/sbin/nft"
-ipset        = "/usr/sbin/ipset"
-iptables     = "/usr/sbin/iptables"
-ip6tables    = "/usr/sbin/ip6tables"
-firewall-cmd = "/usr/sbin/firewall-cmd"
+nft = "/usr/sbin/nft"
 "#);
         assert_eq!(c.expires.as_secs(), 3600);
-        assert_eq!(c.backend, BackendChoice::Auto);
         assert_eq!(c.ipv6, Ipv6::Auto);
         assert!(c.manage_rules, "manage_rules must not be swallowed by [escalate]");
         assert_eq!(c.allow.len(), 5, "allow must not be swallowed by [escalate]");

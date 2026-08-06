@@ -12,6 +12,8 @@
 #[allow(dead_code)]
 mod allow;
 mod args;
+#[allow(dead_code)]
+mod backend;
 mod config;
 #[allow(dead_code)]
 mod duration;
