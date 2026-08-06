@@ -1,7 +1,7 @@
 //! Atomic file writes: stage into a same-directory temp, fsync it, rename over
 //! the target, then fsync the parent. A crash leaves either the old file or the
-//! whole new one, never a torn one -- which is what the state cache
-//! (`/var/cache/flagger/state.toml`) needs, since it is written on a timer and
+//! whole new one, never a torn one -- which is what the state file
+//! (`/var/lib/flagger/state.toml`) needs, since it is written on a timer and
 //! a power cut during a write must not cost the file that was already there.
 //! `tempfile` gives none of these guarantees for free (`persist` does not
 //! fsync), so this uses rustix directly.

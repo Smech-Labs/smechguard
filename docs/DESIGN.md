@@ -153,7 +153,7 @@ allow = [
 # Scores and offense history survive a restart and a reboot. See section 5.6.
 # An empty path disables persistence.
 [state]
-path     = "/var/cache/flagger/state.toml"
+path     = "/var/lib/flagger/state.toml"
 interval = "15m"   # periodic save; 0 saves only on exit
 
 # Repeat offenders are banned for longer each time. See section 5.2.
@@ -287,7 +287,7 @@ src/
     mod.rs         trait Backend, the Runner seam, the retry wrapper
     nft.rs         the only backend
   notify.rs        sd_notify READY/WATCHDOG, a datagram write, no crate
-  state.rs         the /var/cache state file: save, load, age by downtime
+  state.rs         the /var/lib state file: save, load, age by downtime
   atomic.rs        temp + fsync + rename + fsync parent (from boot-manager)
 ```
 
@@ -556,12 +556,15 @@ count. That mattered little when all bans were a flat hour. With an escalation
 ladder and neighbourhood stacking it matters a lot: an offender could reset its
 own ladder by waiting for a `systemctl restart`, and a reboot wiped every
 prefix's history. So the tracker is serialised to
-`/var/cache/flagger/state.toml` on exit and every `state.interval` while running.
+`/var/lib/flagger/state.toml` on exit and every `state.interval` while running.
 
-`/var/cache` rather than `/var/lib` is deliberate. This is derived data --
-flagger rebuilds it by watching the journal again -- so losing it costs accuracy,
-not correctness, and a cache purge is entitled to take it. `CacheDirectory=` in
-the unit is what makes the directory writable under `ProtectSystem=strict`.
+`/var/lib`, the FHS home for variable state meant to persist. flagger *could*
+rebuild this by watching the journal again, which is the argument for
+`/var/cache` -- but rebuilding takes exactly as long as the offenders take to
+come back, and until they do every one of them has a clean ladder and an empty
+neighbourhood. Surviving a cache purge is the whole point of keeping the file at
+all, so it lives with state. `StateDirectory=flagger` in the unit is what makes
+the directory writable under `ProtectSystem=strict`.
 
 **Why the file stores time remaining, not timestamps.** This is the constraint
 that shaped the tracker. `Instant` is CLOCK_MONOTONIC, so its epoch is boot:

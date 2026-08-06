@@ -169,10 +169,12 @@ impl Subnet {
 
 /// Where the tracker's contents survive a restart.
 ///
-/// /var/cache rather than /var/lib deliberately: this is derived data that the
-/// daemon can rebuild by simply watching the journal again, so losing it costs
-/// accuracy rather than correctness, and a cache purge is allowed to take it.
-/// The unit's `CacheDirectory=flagger` is what makes the directory writable
+/// /var/lib, the FHS home for variable state that is meant to persist. flagger
+/// could rebuild this by watching the journal again, which is what would argue
+/// for /var/cache -- but rebuilding takes as long as the offenders take to come
+/// back, and in the meantime every one of them has a clean ladder. Surviving a
+/// cache purge is the point, so it lives with state rather than with caches.
+/// The unit's `StateDirectory=flagger` is what makes the directory writable
 /// under `ProtectSystem=strict`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
@@ -186,7 +188,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         State {
-            path: "/var/cache/flagger/state.toml".into(),
+            path: "/var/lib/flagger/state.toml".into(),
             interval: Duration::from_secs(900),
         }
     }
@@ -698,7 +700,7 @@ allow = [
 ]
 
 [state]
-path     = "/var/cache/flagger/state.toml"
+path     = "/var/lib/flagger/state.toml"
 interval = "15m"
 
 [escalate]

@@ -1,4 +1,4 @@
-//! The state cache: `/var/cache/flagger/state.toml`.
+//! The state file: `/var/lib/flagger/state.toml`.
 //!
 //! tallow kept everything in RAM, so a restart forgot every score and every
 //! offense count. With escalating and neighbourhood-stacked bans that matters
