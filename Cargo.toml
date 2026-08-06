@@ -18,13 +18,19 @@ path = "src/main.rs"
 # Same call as ca-trust made.
 lexopt = "0.3"
 # Config and rule files. `parse` only -- flagger reads TOML and never writes it.
-toml = { version = "0.8", default-features = false, features = ["parse"] }
+# `display` as well as `parse`: the state cache is written in TOML too, so the
+# daemon reads and writes one format and an admin can inspect the cache by eye.
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 # Deserialize target for the above. Same pins urlinux already carries, so
 # nothing here adds a recipe to that tree.
 serde = { version = "1", features = ["derive"] }
 # sigaction for SIGTERM/SIGINT/SIGUSR1. std has no signal API, and signalfd or
 # rustix would both be more machinery for three handlers that set a flag.
 libc = "0.2"
+# Atomic state-cache writes: renameat plus fsync of the file and its parent.
+# The same rustix-direct pattern ca-trust and boot-manager use, rather than
+# tempfile, whose `persist` does not fsync.
+rustix = { version = "1", features = ["fs"] }
 # Rule matching. RegexSet tests every rule in a group in one pass, against
 # tallow's one pcre_exec per pattern per message. unicode-perl is needed for the
 # `\d` the rules use; the bulkier unicode tables (gencat, script, segment) are

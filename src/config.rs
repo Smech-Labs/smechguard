@@ -167,6 +167,37 @@ impl Subnet {
     }
 }
 
+/// Where the tracker's contents survive a restart.
+///
+/// /var/cache rather than /var/lib deliberately: this is derived data that the
+/// daemon can rebuild by simply watching the journal again, so losing it costs
+/// accuracy rather than correctness, and a cache purge is allowed to take it.
+/// The unit's `CacheDirectory=flagger` is what makes the directory writable
+/// under `ProtectSystem=strict`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    /// Empty disables persistence entirely.
+    pub path: PathBuf,
+    /// How often to write while running, insuring against an unclean shutdown.
+    /// Zero saves only on exit.
+    pub interval: Duration,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            path: "/var/cache/flagger/state.toml".into(),
+            interval: Duration::from_secs(900),
+        }
+    }
+}
+
+impl State {
+    pub fn enabled(&self) -> bool {
+        !self.path.as_os_str().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub nft: PathBuf,
@@ -187,6 +218,7 @@ pub struct Config {
     pub allow: AllowList,
     pub escalate: Escalate,
     pub subnet: Subnet,
+    pub state: State,
     pub paths: Paths,
     /// Where this came from, or the default path if no file was present.
     pub source: PathBuf,
@@ -206,6 +238,7 @@ impl Default for Config {
                 forget: Duration::from_secs(7 * 86400),
             },
             subnet: Subnet::default(),
+            state: State::default(),
             paths: Paths::default(),
             source: PathBuf::from(crate::args::DEFAULT_CONFIG),
             from_file: false,
@@ -251,6 +284,13 @@ struct RawSubnet {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+struct RawState {
+    path: Option<PathBuf>,
+    interval: Option<duration::Spec>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct RawPaths {
     nft: Option<PathBuf>,
 }
@@ -264,6 +304,7 @@ struct Raw {
     allow: Option<Vec<String>>,
     escalate: Option<RawEscalate>,
     subnet: Option<RawSubnet>,
+    state: Option<RawState>,
     paths: Option<RawPaths>,
 }
 
@@ -333,6 +374,15 @@ impl Config {
             max: rs.max.unwrap_or(d.subnet.max),
         };
 
+        let rst = raw.state.unwrap_or_default();
+        let state = State {
+            path: rst.path.unwrap_or(d.state.path),
+            interval: match rst.interval {
+                Some(ref r) => resolve(r, path, "state.interval")?,
+                None => d.state.interval,
+            },
+        };
+
         let rp = raw.paths.unwrap_or_default();
         let paths = Paths { nft: rp.nft.unwrap_or(d.paths.nft) };
 
@@ -343,6 +393,7 @@ impl Config {
             allow,
             escalate,
             subnet,
+            state,
             paths,
             source: path.to_path_buf(),
             from_file: true,
@@ -450,6 +501,17 @@ impl Config {
                 "                a first offense next to 3 banned neighbours: {}\n",
                 duration::format(with3)
             ));
+        }
+
+        if self.state.enabled() {
+            let every = if self.state.interval.as_secs() == 0 {
+                "on exit only".to_string()
+            } else {
+                format!("every {}, and on exit", duration::format(self.state.interval))
+            };
+            s.push_str(&format!("  state         {} ({every})\n", self.state.path.display()));
+        } else {
+            s.push_str("  state         disabled: a restart forgets every score\n");
         }
 
         let n = self.allow.len();
@@ -635,6 +697,10 @@ allow = [
   "192.168.0.0/16",
 ]
 
+[state]
+path     = "/var/cache/flagger/state.toml"
+interval = "15m"
+
 [escalate]
 factor = 2
 max    = "7d"
@@ -655,6 +721,7 @@ nft = "/usr/sbin/nft"
         assert_eq!(c.allow.len(), 5, "allow must not be swallowed by [escalate]");
         assert_eq!(c.escalate, Config::default().escalate);
         assert_eq!(c.subnet, Subnet::default());
+        assert_eq!(c.state, State::default());
         assert_eq!(c.paths, Paths::default());
     }
 

@@ -36,14 +36,19 @@ pub enum Action {
     },
 }
 
+// Every time in this module is a *deadline*, never an origin.
+//
+// That is what makes the state cache work across a reboot. `Instant` is
+// CLOCK_MONOTONIC, so its epoch is boot: seconds after a restart there is no
+// representable instant three days in the past, and reconstructing "last seen
+// at T" from a saved file underflows. Deadlines are always now-or-later, so
+// they rebuild as `now + remaining` and survive the gap. See state.rs.
+
 #[derive(Debug, Clone, Copy)]
 struct ActiveBan {
     /// The TTL handed to the firewall, which the ladder may have lengthened.
+    /// Kept for reporting; the deadlines below are what the logic reads.
     applied: Duration,
-    started: Instant,
-}
-
-impl ActiveBan {
     /// When the record must stop claiming to be blocked.
     ///
     /// Half the applied TTL, deliberately well before the firewall entry itself
@@ -51,29 +56,43 @@ impl ActiveBan {
     /// already expired would still hit the short circuit in `observe` and never
     /// be re-banned -- the bypass `data.c:prune()` guards against with the same
     /// halving.
-    fn short_circuit_until(&self) -> Instant {
-        self.started + self.applied / 2
+    short_until: Instant,
+    /// When the firewall entry itself lapses.
+    ends_at: Instant,
+}
+
+impl ActiveBan {
+    fn new(applied: Duration, now: Instant) -> ActiveBan {
+        ActiveBan { applied, short_until: now + applied / 2, ends_at: now + applied }
     }
 
     fn ends(&self) -> Instant {
-        self.started + self.applied
+        self.ends_at
     }
 }
 
 #[derive(Debug)]
 struct Record {
     score: f32,
-    last_seen: Instant,
+    /// When the score tier lapses if nothing further is seen.
+    score_until: Instant,
     ban: Option<ActiveBan>,
     /// Full bans so far. Survives the score tier; this is what escalates.
     offenses: u32,
-    /// End of the most recent ban, from which `forget` is measured.
-    last_ban_end: Option<Instant>,
+    /// When the offense history may be dropped: the last ban's end plus
+    /// `forget`. None until the address has actually been banned.
+    forget_until: Option<Instant>,
 }
 
 impl Record {
-    fn new(now: Instant) -> Record {
-        Record { score: 0.0, last_seen: now, ban: None, offenses: 0, last_ban_end: None }
+    fn new(now: Instant, expires: Duration) -> Record {
+        Record {
+            score: 0.0,
+            score_until: now + expires,
+            ban: None,
+            offenses: 0,
+            forget_until: None,
+        }
     }
 
     /// Retire a ban whose half-life has passed, resetting the score with it.
@@ -83,7 +102,7 @@ impl Record {
     /// >= 1.0 would re-ban the address on its very next message.
     fn refresh(&mut self, now: Instant) {
         if let Some(b) = self.ban {
-            if now >= b.short_circuit_until() {
+            if now >= b.short_until {
                 self.ban = None;
                 self.score = 0.0;
             }
@@ -95,13 +114,52 @@ impl Record {
     }
 }
 
+/// A tracker's contents in remaining-time form, for the state cache.
+///
+/// Deliberately free of `Instant`: this is what crosses a process boundary, and
+/// what state.rs turns into a file.
+#[derive(Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub hosts: Vec<HostState>,
+    pub subnets: Vec<SubnetState>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostState {
+    pub ip: IpAddr,
+    pub score: f32,
+    pub offenses: u32,
+    /// Seconds until the score tier lapses.
+    pub score_in: u64,
+    pub ban: Option<BanState>,
+    /// Seconds until the offense history may be dropped.
+    pub forget_in: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BanState {
+    /// The full TTL this ban was issued for, for reporting.
+    pub applied: u64,
+    /// Seconds until the record stops claiming to be blocked.
+    pub short_in: u64,
+    /// Seconds until the firewall entry lapses.
+    pub ends_in: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubnetState {
+    pub prefix: Cidr,
+    pub bans: u32,
+    pub forget_in: u64,
+}
+
 /// What a neighbourhood has earned so far.
 #[derive(Debug, Default)]
 struct SubnetRecord {
     /// Total full bans issued to hosts in this prefix.
     bans: u32,
-    /// End of the most recent of those, from which `forget` is measured.
-    last_ban_end: Option<Instant>,
+    /// The last ban's end plus `forget`.
+    forget_until: Option<Instant>,
 }
 
 pub struct Tracker {
@@ -176,9 +234,10 @@ impl Tracker {
         let neighbours = self.neighbours(prefix, own);
         let scale = self.subnet.scale(neighbours);
 
-        let rec = self.records.entry(ip).or_insert_with(|| Record::new(now));
+        let expires = self.expires;
+        let rec = self.records.entry(ip).or_insert_with(|| Record::new(now, expires));
         rec.refresh(now);
-        rec.last_seen = now;
+        rec.score_until = now + expires;
 
         // Still inside the half-life of a live ban: the firewall is handling it.
         if rec.blocked() {
@@ -199,15 +258,16 @@ impl Tracker {
             // that has already earned three bans starts at rung 4, not rung 1.
             let rung = rec.offenses.saturating_add(neighbours);
             let ttl = self.escalate.ttl(self.expires, rung);
+            let forget_at = now + ttl + self.escalate.forget;
 
-            rec.ban = Some(ActiveBan { applied: ttl, started: now });
-            rec.last_ban_end = Some(now + ttl);
+            rec.ban = Some(ActiveBan::new(ttl, now));
+            rec.forget_until = Some(forget_at);
             let offense = rec.offenses;
 
             if let Some(p) = prefix {
                 let s = self.subnets.entry(p).or_default();
                 s.bans += 1;
-                s.last_ban_end = Some(now + ttl);
+                s.forget_until = Some(forget_at);
             }
 
             return Action::Ban { ip, ttl, offense, prefix, neighbours };
@@ -226,20 +286,17 @@ impl Tracker {
     /// would reset every offender to a first-timer and the ladder would never
     /// leave its first rung.
     pub fn prune(&mut self, now: Instant) {
-        let expires = self.expires;
-        let forget = self.escalate.forget;
-
         self.records.retain(|_, rec| {
             rec.refresh(now);
 
             if rec.blocked() {
                 return true;
             }
-            if rec.score > 0.0 && now < rec.last_seen + expires {
+            if rec.score > 0.0 && now < rec.score_until {
                 return true;
             }
-            match rec.last_ban_end {
-                Some(end) if rec.offenses > 0 => now < end + forget,
+            match rec.forget_until {
+                Some(until) if rec.offenses > 0 => now < until,
                 _ => false,
             }
         });
@@ -248,10 +305,117 @@ impl Tracker {
         // from the end of the last ban in it. Without this the counter would
         // only ever climb, and a prefix that misbehaved once a year ago would
         // keep penalising whoever moved in since.
-        self.subnets.retain(|_, s| match s.last_ban_end {
-            Some(end) => now < end + forget,
+        self.subnets.retain(|_, s| match s.forget_until {
+            Some(until) => now < until,
             None => false,
         });
+    }
+
+    /// Everything worth carrying across a restart, expressed as time *remaining*
+    /// rather than as absolute instants -- see the note at the top of the module.
+    pub fn snapshot(&self, now: Instant) -> Snapshot {
+        let remaining = |deadline: Instant| -> u64 {
+            deadline.saturating_duration_since(now).as_secs()
+        };
+
+        let hosts = self
+            .records
+            .iter()
+            .filter(|(_, r)| r.score > 0.0 || r.offenses > 0 || r.ban.is_some())
+            .map(|(ip, r)| HostState {
+                ip: *ip,
+                score: r.score,
+                offenses: r.offenses,
+                score_in: remaining(r.score_until),
+                ban: r.ban.map(|b| BanState {
+                    applied: b.applied.as_secs(),
+                    short_in: remaining(b.short_until),
+                    ends_in: remaining(b.ends_at),
+                }),
+                forget_in: r.forget_until.map(remaining),
+            })
+            .collect();
+
+        let subnets = self
+            .subnets
+            .iter()
+            .filter_map(|(p, s)| {
+                s.forget_until.map(|until| SubnetState {
+                    prefix: *p,
+                    bans: s.bans,
+                    forget_in: remaining(until),
+                })
+            })
+            .filter(|s| s.forget_in > 0)
+            .collect();
+
+        Snapshot { hosts, subnets }
+    }
+
+    /// Rebuild from a snapshot whose remaining times already account for however
+    /// long flagger was not running.
+    ///
+    /// Anything that ran out while we were down simply does not come back.
+    /// Returns the number of host records restored.
+    pub fn restore(&mut self, snap: Snapshot, now: Instant) -> usize {
+        for h in snap.hosts {
+            if h.score_in == 0 && h.forget_in.unwrap_or(0) == 0 && h.ban.is_none() {
+                continue;
+            }
+            let mut rec = Record {
+                score: h.score,
+                score_until: now + Duration::from_secs(h.score_in),
+                ban: h.ban.and_then(|b| {
+                    (b.ends_in > 0).then(|| ActiveBan {
+                        applied: Duration::from_secs(b.applied),
+                        short_until: now + Duration::from_secs(b.short_in),
+                        ends_at: now + Duration::from_secs(b.ends_in),
+                    })
+                }),
+                offenses: h.offenses,
+                forget_until: h.forget_in.map(|f| now + Duration::from_secs(f)),
+            };
+            // A ban whose half-life passed while we were down is retired here,
+            // exactly as it would have been by a live prune.
+            rec.refresh(now);
+            if rec.score == 0.0 && rec.offenses == 0 && rec.ban.is_none() {
+                continue;
+            }
+            self.records.insert(h.ip, rec);
+        }
+
+        for s in snap.subnets {
+            if s.forget_in == 0 || s.bans == 0 {
+                continue;
+            }
+            self.subnets.insert(
+                s.prefix,
+                SubnetRecord {
+                    bans: s.bans,
+                    forget_until: Some(now + Duration::from_secs(s.forget_in)),
+                },
+            );
+        }
+
+        self.records.len()
+    }
+
+    /// Bans still in force, with the time each has left.
+    ///
+    /// The caller must push these back into the firewall after a restart. A
+    /// clean shutdown deletes the nft table, so without this a restored record
+    /// would short-circuit `observe` as blocked while nothing was actually
+    /// dropping its packets -- the same bypass the half-life rule exists to
+    /// prevent, reintroduced through the back door.
+    pub fn active_bans(&self, now: Instant) -> Vec<(IpAddr, Duration)> {
+        self.records
+            .iter()
+            .filter_map(|(ip, r)| {
+                let b = r.ban?;
+                let left = b.ends_at.saturating_duration_since(now);
+                (!left.is_zero()).then_some((*ip, left))
+            })
+            .collect()
     }
 
     pub fn len(&self) -> usize {

@@ -91,14 +91,13 @@ Everything in 1.2 is fixed for free by the port; none of it requires new design.
   it keeps the dependency surface at zero and matches what an admin can reproduce
   by hand from the man page.
 - No config compatibility with tallow. Clean break, per decision in section 4.
-- No state persistence across restarts. Bans live in the firewall set with their
-  own timeout and survive a daemon restart on their own; the score table does not,
-  and that is acceptable -- same as tallow.
+- No database. State persists (section 5.6), but as one small TOML file written
+  atomically, not a store with a schema and a migration story.
 
 
 ## 3. Dependencies
 
-Five direct crates. Every one is already vendored in your tree, so this adds no
+Six direct crates. Every one is already vendored in your tree, so this adds no
 new recipe to urlinux.
 
 | Crate | Version | Already in | Why |
@@ -108,14 +107,15 @@ new recipe to urlinux.
 | `serde` | 1, `derive` | urlinux workspace deps | Deserialize into the config structs. |
 | `lexopt` | 0.3 | ca-trust | Argument parsing. Six flags do not justify clap. |
 | `libc` | 0.2 | urlinux workspace deps | `sigaction` for SIGTERM/SIGINT/SIGUSR1. |
+| `rustix` | 1, `fs` | ca-trust, boot-manager | Atomic state-cache writes. |
 
 Plus `libsystemd` linked at build time for sd-journal -- the same runtime
 dependency tallow already has.
 
-`rustix` is deliberately absent: flagger writes no files, so boot-manager's
-atomic-write pattern has nothing to do here. If a future `--state-file` lands,
-pull in `rustix = { version = "1", features = ["fs"] }` and reuse
-`boot-manager/src/atomic.rs` rather than inventing a second one.
+`rustix` is here for exactly the reason this section used to say it would be:
+the state cache in 5.6 needs an atomic write, so `src/atomic.rs` is
+`boot-manager/src/atomic.rs` carried over rather than a second implementation of
+the same four syscalls. Keep the two in sync by hand.
 
 One note on `toml` 0.8 + `serde` derive: it drags in the `proc-macro2`/`quote`/
 `syn` trio at build time. Extracting from `toml::Table` by hand would avoid that
@@ -149,6 +149,12 @@ allow = [
   "172.16.0.0/12",
   "192.168.0.0/16",
 ]
+
+# Scores and offense history survive a restart and a reboot. See section 5.6.
+# An empty path disables persistence.
+[state]
+path     = "/var/cache/flagger/state.toml"
+interval = "15m"   # periodic save; 0 saves only on exit
 
 # Repeat offenders are banned for longer each time. See section 5.2.
 [escalate]
@@ -281,6 +287,8 @@ src/
     mod.rs         trait Backend, the Runner seam, the retry wrapper
     nft.rs         the only backend
   notify.rs        sd_notify READY/WATCHDOG, a datagram write, no crate
+  state.rs         the /var/cache state file: save, load, age by downtime
+  atomic.rs        temp + fsync + rename + fsync parent (from boot-manager)
 ```
 
 Following boot-manager's convention: `tracker` is pure and I/O-free, and it is the
@@ -541,7 +549,51 @@ anything the impl knows about: on failure, teardown -> setup -> retry, three
 times, then give up. It is what recovers when someone flushes the ruleset out
 from under the daemon.
 
-### 5.6 Process integration
+### 5.6 State across restarts
+
+tallow held everything in RAM, so a restart forgot every score and every offense
+count. That mattered little when all bans were a flat hour. With an escalation
+ladder and neighbourhood stacking it matters a lot: an offender could reset its
+own ladder by waiting for a `systemctl restart`, and a reboot wiped every
+prefix's history. So the tracker is serialised to
+`/var/cache/flagger/state.toml` on exit and every `state.interval` while running.
+
+`/var/cache` rather than `/var/lib` is deliberate. This is derived data --
+flagger rebuilds it by watching the journal again -- so losing it costs accuracy,
+not correctness, and a cache purge is entitled to take it. `CacheDirectory=` in
+the unit is what makes the directory writable under `ProtectSystem=strict`.
+
+**Why the file stores time remaining, not timestamps.** This is the constraint
+that shaped the tracker. `Instant` is CLOCK_MONOTONIC, so its epoch is boot:
+seconds after a reboot there is no representable instant three days in the past,
+and a file saying "last banned at T" cannot be turned back into one. Every time
+in `tracker` is therefore a *deadline* rather than an origin -- `score_until`,
+`short_until`, `ends_at`, `forget_until` -- all of which are now-or-later and
+rebuild cleanly as `now + remaining`.
+
+Downtime is the only thing left to account for, and that does need a wall clock,
+so the file carries a `saved` stamp in UNIX seconds. On load the elapsed wall
+time is subtracted from every remaining value; whatever ran out while flagger was
+down does not come back, and a record with nothing left on any clock is dropped
+rather than restored as a husk. A backwards clock step (an NTP correction across
+a restart) is clamped to zero elapsed rather than credited, costing at most a
+slightly over-long ban.
+
+**Restoring a ban means re-applying it.** A clean shutdown deletes the nft table,
+so a restored record that still claimed to be blocked would short-circuit
+`observe` while nothing at all was dropping that address's packets. That is the
+bypass the half-life rule in 1.1 exists to prevent, walked back in through the
+state file. `Tracker::active_bans` hands the daemon every live ban with the time
+it has left, and those go into the set before `READY=1` is sent -- so an address
+banned before the restart is still banned the moment flagger starts filtering
+again.
+
+The cache is an optimisation, never a requirement: missing, unreadable, corrupt,
+or from a future `version` are all a warning and an empty tracker. The
+alternative -- refusing to start because a cache file is bad -- would leave the
+host with no filtering at all, which is strictly worse than a forgotten score.
+
+### 5.7 Process integration
 
 - **sd_notify** without a crate: read `NOTIFY_SOCKET`, write `READY=1` after
   backend setup, and `WATCHDOG=1` each loop iteration if `WATCHDOG_USEC` is set.

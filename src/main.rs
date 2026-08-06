@@ -11,6 +11,7 @@
 // binding will reach for. Drop each attribute as its consumer lands.
 #[allow(dead_code)]
 mod allow;
+mod atomic;
 mod args;
 mod backend;
 mod config;
@@ -21,6 +22,7 @@ mod journal;
 mod notify;
 mod rules;
 mod signals;
+mod state;
 mod tracker;
 
 use std::process::ExitCode;

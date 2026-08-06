@@ -11,6 +11,7 @@ use crate::duration;
 use crate::notify::{self, logerr, loginfo, lognotice, logwarn};
 use crate::rules::RuleSet;
 use crate::signals;
+use crate::state;
 use crate::tracker::{Action, Tracker};
 
 /// How long to block in `sd_journal_wait` before looking around.
@@ -121,6 +122,64 @@ impl<B: Backend> Daemon<B> {
         }
     }
 
+    /// Reload the state cache and put its live bans back into the firewall.
+    ///
+    /// The second half is not optional. A clean shutdown tears the nft table
+    /// down, so a restored record that still claims to be blocked would
+    /// short-circuit `observe` while nothing at all was dropping that address's
+    /// packets -- the same bypass the half-life rule exists to prevent, let back
+    /// in through the state file.
+    fn restore(&mut self) {
+        if !self.cfg.state.enabled() {
+            return;
+        }
+        let snap = state::load_or_empty(&self.cfg.state.path);
+        if snap.hosts.is_empty() && snap.subnets.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        self.tracker.restore(snap, now);
+
+        let live = self.tracker.active_bans(now);
+        if live.is_empty() || self.dry_run {
+            return;
+        }
+        let mut failed = 0;
+        for (ip, left) in &live {
+            if backend::block_with_retry(&mut self.backend, *ip, *left).is_err() {
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            logwarn!("{failed} of {} restored ban(s) could not be reapplied", live.len());
+        } else {
+            loginfo!("reapplied {} ban(s) still in force", live.len());
+        }
+    }
+
+    /// Write the state cache. Never fatal: losing it costs accuracy, not safety.
+    ///
+    /// `announce` is false for the periodic save, which would otherwise put a
+    /// line in the journal every interval forever -- a log-noise daemon has no
+    /// business being one of the noisier things in the log.
+    fn save(&self, announce: bool) {
+        if !self.cfg.state.enabled() {
+            return;
+        }
+        let snap = self.tracker.snapshot(Instant::now());
+        match state::save(&self.cfg.state.path, &snap) {
+            Ok(()) if announce => loginfo!(
+                "saved {} address(es) and {} subnet(s) to {}",
+                snap.hosts.len(),
+                snap.subnets.len(),
+                self.cfg.state.path.display()
+            ),
+            Ok(()) => {}
+            Err(e) => logwarn!("could not save state: {e}"),
+        }
+    }
+
     /// Open the journal, install filters, seek to the tail, build the ruleset.
     pub fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let mut journal = crate::journal::Journal::open()?;
@@ -141,6 +200,10 @@ impl<B: Backend> Daemon<B> {
             self.backend.setup()?;
         }
 
+        // Restore before announcing readiness, so an offender that was banned
+        // before the restart is still banned the moment we start filtering.
+        self.restore();
+
         let watchdog = notify::watchdog_interval();
         notify::ready();
         notify::status("watching");
@@ -152,6 +215,7 @@ impl<B: Backend> Daemon<B> {
         );
 
         let mut last_ping = Instant::now();
+        let mut last_save = Instant::now();
 
         loop {
             let wait = journal.wait(POLL);
@@ -207,10 +271,19 @@ impl<B: Backend> Daemon<B> {
                     last_ping = Instant::now();
                 }
             }
+
+            // Insurance against a power cut or an OOM kill, which never reach
+            // the shutdown save below.
+            let every = self.cfg.state.interval;
+            if !every.is_zero() && last_save.elapsed() >= every {
+                self.save(false);
+                last_save = Instant::now();
+            }
         }
 
         notify::stopping();
         loginfo!("exiting after {} ban(s), tracking {}", self.bans, self.tracker.len());
+        self.save(true);
 
         if !self.dry_run {
             if let Err(e) = self.backend.teardown() {
@@ -440,6 +513,140 @@ mod tests {
             }
             other => panic!("expected a ban, got {other:?}"),
         }
+    }
+
+    // --- restart persistence ------------------------------------------------
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir()
+            .join(format!("flagger-daemon-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        d.join("state.toml")
+    }
+
+    /// Drive an address to a ban, returning the daemon so its state can be saved.
+    fn banned_daemon(state_path: PathBuf) -> Daemon<Nft<Recorder>> {
+        let mut cfg = Config::default();
+        cfg.state.path = state_path;
+        let backend = Nft::new(Recorder::default(), &cfg, true);
+        let mut d = Daemon::new(cfg, rules(), backend, false);
+
+        let now = Instant::now();
+        let line = "Failed password for root from 203.0.113.50 port 22 ssh2";
+        for ts in 0..2u64 {
+            let acts = d.process(line, 1000 + ts, sshd, now);
+            for a in &acts {
+                d.apply(a);
+            }
+        }
+        assert!(d.bans > 0, "the fixture must actually ban something");
+        d
+    }
+
+    /// The whole point: a restart must not hand an offender a clean slate.
+    #[test]
+    fn a_restart_keeps_scores_offenses_and_neighbourhoods() {
+        let path = scratch("restart");
+        let first = banned_daemon(path.clone());
+        first.save(true);
+
+        // A brand new daemon, as after `systemctl restart`.
+        let mut cfg = Config::default();
+        cfg.state.path = path.clone();
+        let backend = Nft::new(Recorder::default(), &cfg, true);
+        let mut second = Daemon::new(cfg, rules(), backend, false);
+        second.restore();
+
+        assert_eq!(second.tracker.len(), 1, "the offender came back");
+
+        // And its ladder did not reset: a *different* host in the same /24 is
+        // now treated as a neighbour of a known offender, which only works if
+        // the subnet counter survived too.
+        let now = Instant::now();
+        let line = "Failed password for root from 203.0.113.51 port 22 ssh2";
+        let acts = second.process(line, 5000, sshd, now);
+        match acts.iter().find(|a| matches!(a, Action::Ban { .. })) {
+            Some(Action::Ban { neighbours, ttl, .. }) => {
+                assert_eq!(*neighbours, 1, "the /24's history survived the restart");
+                assert_eq!(*ttl, Duration::from_secs(7200));
+            }
+            _ => panic!("expected the neighbour to be banned: {acts:?}"),
+        }
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// A clean shutdown deletes the nft table, so restoring a record that still
+    /// claims to be blocked without re-adding it to the firewall would leave the
+    /// address free while flagger believed it was covered.
+    #[test]
+    fn restored_bans_are_pushed_back_into_the_firewall() {
+        let path = scratch("reapply");
+        let first = banned_daemon(path.clone());
+        first.save(true);
+
+        let mut cfg = Config::default();
+        cfg.state.path = path.clone();
+        let backend = Nft::new(Recorder::default(), &cfg, true);
+        let mut second = Daemon::new(cfg, rules(), backend, false);
+        second.restore();
+
+        let sent: Vec<String> = second
+            .backend
+            .runner
+            .calls
+            .iter()
+            .map(|c| c.args.join(" "))
+            .collect();
+        assert!(
+            sent.iter().any(|a| a.contains("add element") && a.contains("203.0.113.50")),
+            "the restored ban must reach nft: {sent:?}"
+        );
+        // With its *remaining* time, not a fresh full TTL.
+        let el = sent.iter().find(|a| a.contains("203.0.113.50")).unwrap();
+        assert!(el.contains("timeout 3"), "should be ~3599s remaining, got {el}");
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_dry_run_restores_state_but_still_touches_nothing() {
+        let path = scratch("dryrestore");
+        let first = banned_daemon(path.clone());
+        first.save(true);
+
+        let mut cfg = Config::default();
+        cfg.state.path = path.clone();
+        let backend = Nft::new(Recorder::default(), &cfg, true);
+        let mut second = Daemon::new(cfg, rules(), backend, true);
+        second.restore();
+
+        assert_eq!(second.tracker.len(), 1);
+        assert!(second.backend.runner.calls.is_empty(), "dry run must stay read-only");
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn persistence_can_be_turned_off() {
+        let mut cfg = Config::default();
+        cfg.state.path = PathBuf::new();
+        assert!(!cfg.state.enabled());
+        let backend = Nft::new(Recorder::default(), &cfg, true);
+        let d = Daemon::new(cfg, rules(), backend, false);
+        // Neither direction should touch the filesystem or the backend.
+        d.save(true);
+    }
+
+    #[test]
+    fn a_missing_cache_is_a_normal_first_start() {
+        let mut cfg = Config::default();
+        cfg.state.path = scratch("absent");
+        let backend = Nft::new(Recorder::default(), &cfg, true);
+        let mut d = Daemon::new(cfg, rules(), backend, false);
+        d.restore();
+        assert!(d.tracker.is_empty());
+        assert!(d.backend.runner.calls.is_empty());
     }
 
     #[test]

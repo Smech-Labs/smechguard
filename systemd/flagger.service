@@ -24,6 +24,11 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN
 ProtectSystem=strict
 ProtectHome=yes
+# The score and offense cache. Under ProtectSystem=strict this is what makes
+# /var/cache/flagger writable, and it survives a reboot so an offender cannot
+# reset its escalation ladder by waiting for one.
+CacheDirectory=flagger
+CacheDirectoryMode=0700
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
