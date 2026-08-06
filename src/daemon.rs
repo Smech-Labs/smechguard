@@ -397,6 +397,51 @@ mod tests {
         assert!(args.contains("timeout 7200s"), "second offense is 2h: {args}");
     }
 
+    /// One root password failure is enough in a neighbourhood that has already
+    /// produced a ban, and that is deliberate: a direct SSH attempt as root is
+    /// about as strong a signal of malice as a single log line carries.
+    ///
+    /// The arithmetic behind it, so nobody has to rediscover it: the line
+    /// matches two shipped rules -- the general `Failed .* for .*` at 0.2 and
+    /// the root-specific one at 0.5 -- for 0.7 raw. With one banned neighbour
+    /// the multiplier is 1.5, so 0.7 becomes 1.05 and crosses on the first
+    /// message rather than the second. Lowering subnet.multiplier to 0.25 is
+    /// what backs this off, if a site ever wants it.
+    #[test]
+    fn one_root_failure_bans_outright_next_to_a_prior_offender() {
+        let mut d = daemon(true);
+        let now = Instant::now();
+        let line = |a: &str| format!("Failed password for root from {a} port 22 ssh2");
+        let mut ts = 1000;
+
+        let count_bans = |d: &mut Daemon<Nft<Recorder>>, addr: &str, ts: u64| {
+            d.process(&line(addr), ts, sshd, now)
+                .into_iter()
+                .filter(|a| matches!(a, Action::Ban { .. }))
+                .collect::<Vec<_>>()
+        };
+
+        // A clean /24: the first host needs two lines to reach 1.0.
+        assert!(count_bans(&mut d, "203.0.113.20", ts).is_empty());
+        ts += 1;
+        let first = count_bans(&mut d, "203.0.113.20", ts);
+        assert_eq!(first.len(), 1, "two lines should ban the first host");
+        ts += 1;
+
+        // A different host in the same /24, seen for the very first time.
+        let second = count_bans(&mut d, "203.0.113.21", ts);
+        assert_eq!(second.len(), 1, "one line must be enough here");
+        match &second[0] {
+            Action::Ban { ttl, offense, neighbours, .. } => {
+                assert_eq!(*offense, 1);
+                assert_eq!(*neighbours, 1);
+                // rung = 1 own + 1 neighbour -> 2h, not 1h.
+                assert_eq!(*ttl, Duration::from_secs(7200));
+            }
+            other => panic!("expected a ban, got {other:?}"),
+        }
+    }
+
     #[test]
     fn dry_run_never_touches_the_backend() {
         let mut d = daemon(true);

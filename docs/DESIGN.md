@@ -381,6 +381,16 @@ banned 203.0.113.99 for 8h (offense 1, +3 in 203.0.113.0/24)
 banned 198.51.100.7 for 1h (offense 1)
 ```
 
+**The default is deliberately sharp.** `multiplier = 0.5` is more aggressive
+than the ladder alone suggests, because rule scores stack within a message. A
+`Failed password for root` line matches two shipped rules -- the general
+`Failed .* for .*` at 0.2 and the root-specific one at 0.5 -- for 0.7 raw. One
+banned neighbour scales that to 1.05, so it crosses on the *first* message
+rather than the second. That is intended: a direct SSH attempt as root is about
+as strong a signal of malice as a single log line carries, and next door to a
+known offender it does not deserve a second chance. `subnet.multiplier = 0.25`
+is the knob that backs it off for a site that disagrees.
+
 **Why a multiplier and not a starting score.** The safety property is structural
 rather than a cap: any multiple of zero activity is still zero. flagger can never
 ban an address that has done nothing itself, however bad its neighbours are. A
