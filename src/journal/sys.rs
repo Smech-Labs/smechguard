@@ -35,6 +35,9 @@ unsafe extern "C" {
     pub fn sd_journal_add_disjunction(j: *mut sd_journal) -> c_int;
 
     pub fn sd_journal_seek_tail(j: *mut sd_journal) -> c_int;
+    /// Only the disjunction regression test needs to read from the start.
+    #[cfg(test)]
+    pub fn sd_journal_seek_head(j: *mut sd_journal) -> c_int;
     pub fn sd_journal_next(j: *mut sd_journal) -> c_int;
     pub fn sd_journal_previous(j: *mut sd_journal) -> c_int;
 

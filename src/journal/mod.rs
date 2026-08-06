@@ -120,6 +120,14 @@ impl Journal {
         Ok(())
     }
 
+    /// Rewind to the oldest entry. Test-only: the daemon never replays history.
+    #[cfg(test)]
+    pub fn seek_head(&mut self) -> Result<()> {
+        // SAFETY: live handle.
+        check(unsafe { sys::sd_journal_seek_head(self.ptr) }, "sd_journal_seek_head")?;
+        Ok(())
+    }
+
     /// Step to the next entry. False when the current batch is exhausted.
     pub fn advance(&mut self) -> Result<bool> {
         // SAFETY: live handle.
@@ -223,6 +231,66 @@ mod tests {
         j.seek_tail().expect("seek_tail");
         // At the tail there is nothing left to read.
         assert!(!j.advance().expect("advance"));
+    }
+
+    /// Count entries the given groups select, up to `cap`.
+    #[cfg(test)]
+    fn count_matching(groups: &[Vec<String>], cap: u32) -> Option<u32> {
+        let mut j = Journal::open().ok()?;
+        j.add_matches(groups).ok()?;
+        j.seek_head().ok()?;
+        let mut n = 0;
+        while n < cap {
+            match j.advance() {
+                Ok(true) => n += 1,
+                _ => break,
+            }
+        }
+        Some(n)
+    }
+
+    /// Groups on different fields must OR, and this has to be able to fail.
+    ///
+    /// The two fields are chosen so nothing can satisfy both: a kernel message
+    /// carries no `_UID`, and a message from an ordinary user is not
+    /// `_TRANSPORT=kernel`. Flattening them into one match list -- which is what
+    /// tallow does -- ANDs them into a filter selecting nothing at all.
+    ///
+    /// So the assertion is comparative, not absolute: if either group matches
+    /// anything on its own, the combination must match something too. Asserting
+    /// only "the combination found entries" would pass vacuously on a host where
+    /// neither field is readable, which is exactly the case a regression would
+    /// look like.
+    #[test]
+    fn groups_on_different_fields_or_rather_than_and() {
+        const CAP: u32 = 2_000;
+        let kernel = vec!["_TRANSPORT=kernel".to_string()];
+        let user = vec!["_UID=1000".to_string()];
+
+        let Some(unfiltered) = count_matching(&[], 1) else {
+            eprintln!("skipping: journal unavailable");
+            return;
+        };
+        if unfiltered == 0 {
+            eprintln!("skipping: this journal has no readable entries");
+            return;
+        }
+
+        let a = count_matching(std::slice::from_ref(&kernel), CAP).expect("count kernel");
+        let b = count_matching(std::slice::from_ref(&user), CAP).expect("count user");
+        let both = count_matching(&[kernel, user], CAP).expect("count combined");
+
+        eprintln!("kernel={a} user={b} combined={both}");
+
+        if a == 0 && b == 0 {
+            eprintln!("skipping: neither field is readable by this user");
+            return;
+        }
+        assert!(
+            both >= a.max(b),
+            "combined selected {both} but the groups select {a} and {b} alone; \
+             an OR can only widen, so this is the AND that flattening produces"
+        );
     }
 
     /// `wait` must return within its timeout and never error.
