@@ -167,6 +167,9 @@ pub struct Tracker {
     escalate: Escalate,
     subnet: Subnet,
     allow: AllowList,
+    /// Ceiling on tracked addresses, and separately on tracked networks.
+    /// Zero means unlimited.
+    max_records: usize,
     records: HashMap<IpAddr, Record>,
     subnets: HashMap<Cidr, SubnetRecord>,
 }
@@ -177,12 +180,14 @@ impl Tracker {
         escalate: Escalate,
         subnet: Subnet,
         allow: AllowList,
+        max_records: usize,
     ) -> Tracker {
         Tracker {
             expires,
             escalate,
             subnet,
             allow,
+            max_records,
             records: HashMap::new(),
             subnets: HashMap::new(),
         }
@@ -194,6 +199,7 @@ impl Tracker {
             cfg.escalate.clone(),
             cfg.subnet.clone(),
             cfg.allow.clone(),
+            cfg.state.max_records,
         )
     }
 
@@ -285,7 +291,7 @@ impl Tracker {
     /// is what the escalation ladder reads; evicting on the score clock alone
     /// would reset every offender to a first-timer and the ladder would never
     /// leave its first rung.
-    pub fn prune(&mut self, now: Instant) {
+    pub fn prune(&mut self, now: Instant) -> usize {
         self.records.retain(|_, rec| {
             rec.refresh(now);
 
@@ -309,6 +315,74 @@ impl Tracker {
             Some(until) => now < until,
             None => false,
         });
+
+        self.enforce_cap(now)
+    }
+
+    /// Drop the least valuable records once over `max_records`.
+    ///
+    /// Retention bounds how *long* a record lives, not how many there are: a
+    /// hard enough scan yields arbitrarily many distinct addresses inside one
+    /// `forget` window, and both the table and the file it is written to would
+    /// grow without limit. Returns how many were evicted, so the caller can say
+    /// so -- the tracker itself stays I/O-free.
+    ///
+    /// Value order, least valuable first: never-banned before banned, then
+    /// fewer offenses, then less time left. A live ban is the last thing to go,
+    /// because dropping one loses a ban that is currently in the firewall.
+    fn enforce_cap(&mut self, now: Instant) -> usize {
+        let max = self.max_records;
+        if max == 0 {
+            return 0;
+        }
+
+        let mut evicted = 0;
+
+        if self.records.len() > max {
+            let excess = self.records.len() - max;
+            let mut ranked: Vec<(IpAddr, (bool, u32, Duration))> = self
+                .records
+                .iter()
+                .map(|(ip, r)| {
+                    let left = r
+                        .forget_until
+                        .unwrap_or(r.score_until)
+                        .max(r.score_until)
+                        .saturating_duration_since(now);
+                    (*ip, (r.ban.is_some(), r.offenses, left))
+                })
+                .collect();
+            ranked.sort_by_key(|e| e.1);
+            for (ip, _) in ranked.into_iter().take(excess) {
+                self.records.remove(&ip);
+                evicted += 1;
+            }
+        }
+
+        // Networks are capped on the same knob. An attacker rotating across
+        // many IPv6 /64s creates a prefix record per /64, so this is not
+        // hypothetical for v6.
+        if self.subnets.len() > max {
+            let excess = self.subnets.len() - max;
+            let mut ranked: Vec<(Cidr, (u32, Duration))> = self
+                .subnets
+                .iter()
+                .map(|(p, s)| {
+                    let left = s
+                        .forget_until
+                        .map(|u| u.saturating_duration_since(now))
+                        .unwrap_or_default();
+                    (*p, (s.bans, left))
+                })
+                .collect();
+            ranked.sort_by_key(|e| e.1);
+            for (p, _) in ranked.into_iter().take(excess) {
+                self.subnets.remove(&p);
+                evicted += 1;
+            }
+        }
+
+        evicted
     }
 
     /// Everything worth carrying across a restart, expressed as time *remaining*
@@ -503,11 +577,11 @@ mod tests {
     }
 
     fn tracker(factor: u32) -> Tracker {
-        Tracker::new(HOUR, esc(factor), no_subnet(), AllowList::defaults())
+        Tracker::new(HOUR, esc(factor), no_subnet(), AllowList::defaults(), 0)
     }
 
     fn tracker_with(factor: u32, subnet: Subnet) -> Tracker {
-        Tracker::new(HOUR, esc(factor), subnet, AllowList::defaults())
+        Tracker::new(HOUR, esc(factor), subnet, AllowList::defaults(), 0)
     }
 
     fn secs(n: u64) -> Duration {
@@ -763,7 +837,7 @@ mod tests {
     #[test]
     fn forget_is_measured_from_the_end_of_the_ban_not_the_start() {
         let escalate = Escalate { factor: 2, max: secs(7 * 86400), forget: secs(7 * 86400) };
-        let mut t = Tracker::new(secs(7 * 86400), escalate, no_subnet(), AllowList::defaults());
+        let mut t = Tracker::new(secs(7 * 86400), escalate, no_subnet(), AllowList::defaults(), 0);
         let t0 = Instant::now();
         let a = ip("192.0.2.1");
 
@@ -779,7 +853,7 @@ mod tests {
     #[test]
     fn the_ladder_respects_its_ceiling() {
         let escalate = Escalate { factor: 2, max: secs(4 * 3600), forget: secs(86400) };
-        let mut t = Tracker::new(HOUR, escalate, no_subnet(), AllowList::defaults());
+        let mut t = Tracker::new(HOUR, escalate, no_subnet(), AllowList::defaults(), 0);
         let mut now = Instant::now();
         let a = ip("192.0.2.1");
 
@@ -1004,7 +1078,7 @@ mod tests {
     #[test]
     fn subnet_history_is_forgotten_too() {
         let escalate = Escalate { factor: 2, max: secs(7 * 86400), forget: secs(86400) };
-        let mut t = Tracker::new(HOUR, escalate, hood(), AllowList::defaults());
+        let mut t = Tracker::new(HOUR, escalate, hood(), AllowList::defaults(), 0);
         let t0 = Instant::now();
 
         for host in ["203.0.113.1", "203.0.113.2"] {
@@ -1057,6 +1131,128 @@ mod tests {
         let s = t.dump(now);
         assert!(s.contains("203.0.113.0/24"), "{s}");
         assert!(s.contains("tracked subnet"), "{s}");
+    }
+
+    // --- the record cap -----------------------------------------------------
+
+    fn capped(max: usize) -> Tracker {
+        Tracker::new(HOUR, esc(2), no_subnet(), AllowList::defaults(), max)
+    }
+
+    /// Fill with distinct addresses, `banned` of which reach a ban.
+    fn fill(t: &mut Tracker, total: u32, banned: u32, now: Instant) {
+        for i in 0..total {
+            let a = IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000u32 + i));
+            if i < banned {
+                t.observe(a, 1.0, None, now);
+            } else {
+                t.observe(a, 0.25, None, now);
+            }
+        }
+    }
+
+    #[test]
+    fn the_cap_bounds_the_table() {
+        let mut t = capped(100);
+        let now = Instant::now();
+        fill(&mut t, 500, 0, now);
+        assert_eq!(t.len(), 500, "nothing is dropped before a prune");
+
+        let evicted = t.prune(now);
+        assert_eq!(t.len(), 100);
+        assert_eq!(evicted, 400);
+    }
+
+    /// Eviction has to be by value, not arbitrary: a live ban is in the
+    /// firewall, and dropping its record loses the ban on the next restart.
+    #[test]
+    fn the_cap_evicts_the_least_valuable_first() {
+        let mut t = capped(50);
+        let now = Instant::now();
+        // 50 banned, 450 merely watched.
+        fill(&mut t, 500, 50, now);
+        t.prune(now);
+
+        assert_eq!(t.len(), 50);
+        // Every survivor should be one of the banned ones.
+        for i in 0..50u32 {
+            let a = IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000u32 + i));
+            assert_eq!(t.offenses_of(a), 1, "banned address {i} should have survived");
+        }
+    }
+
+    #[test]
+    fn more_offenses_outrank_fewer() {
+        let mut t = capped(2);
+        let now = Instant::now();
+        let a = ip("203.0.113.1");
+        let b = ip("203.0.113.2");
+        let c = ip("203.0.113.3");
+
+        // `a` earns three bans, `b` one, `c` none.
+        let mut at = now;
+        for _ in 0..3 {
+            t.observe(a, 1.0, None, at);
+            at += HOUR + secs(1);
+            t.prune(at);
+        }
+        t.observe(b, 1.0, None, at);
+        t.observe(c, 0.25, None, at);
+
+        t.prune(at);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.offenses_of(a), 3, "the worst offender must survive");
+        assert_eq!(t.offenses_of(b), 1);
+        assert_eq!(t.score_of(c), 0.0, "the never-banned one goes first");
+    }
+
+    #[test]
+    fn zero_means_unlimited() {
+        let mut t = capped(0);
+        let now = Instant::now();
+        fill(&mut t, 1000, 0, now);
+        assert_eq!(t.prune(now), 0);
+        assert_eq!(t.len(), 1000);
+    }
+
+    #[test]
+    fn the_cap_does_not_fire_below_the_limit() {
+        let mut t = capped(1000);
+        let now = Instant::now();
+        fill(&mut t, 100, 10, now);
+        assert_eq!(t.prune(now), 0);
+        assert_eq!(t.len(), 100);
+    }
+
+    /// An attacker rotating across IPv6 /64s makes a prefix record per /64, so
+    /// the neighbourhood table needs the same backstop as the address table.
+    #[test]
+    fn networks_are_capped_too() {
+        let subnet = Subnet { v4: 24, v6: 64, multiplier: 0.5, max: 4.0 };
+        let mut t = Tracker::new(HOUR, esc(2), subnet, AllowList::defaults(), 10);
+        let now = Instant::now();
+
+        // 200 distinct /24s, one banned host in each.
+        for i in 0..200u32 {
+            let a = IpAddr::V4(std::net::Ipv4Addr::from(0x0b00_0000u32 + i * 256));
+            t.observe(a, 1.0, None, now);
+        }
+        assert_eq!(t.subnets.len(), 200);
+        t.prune(now);
+        assert!(t.subnets.len() <= 10, "got {}", t.subnets.len());
+        assert!(t.len() <= 10);
+    }
+
+    /// Expiry still does the ordinary work; the cap is only a backstop.
+    #[test]
+    fn expiry_runs_before_the_cap_is_needed() {
+        let mut t = capped(1000);
+        let now = Instant::now();
+        fill(&mut t, 100, 0, now);
+        // Everything here is score-only, so it lapses after `expires`.
+        let evicted = t.prune(now + HOUR + secs(1));
+        assert_eq!(evicted, 0, "these went on the retention clock, not the cap");
+        assert!(t.is_empty());
     }
 
     // --- pruning ------------------------------------------------------------

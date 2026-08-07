@@ -498,9 +498,11 @@ mod sizing {
     //!  100,000 hosts      17 MB   save 1.8s    load 7.4s
     //! ```
     //!
-    //! The population is bounded by retention, not by traffic: a banned address
-    //! is held for its ban plus `escalate.forget` (up to 14 days on the
-    //! defaults), and one merely scored for `expires` (one hour).
+    //! Below the cap the population is bounded by retention rather than by
+    //! traffic: a banned address is held for its ban plus `escalate.forget` (up
+    //! to 14 days on the defaults), and one merely scored for `expires` (one
+    //! hour). `state.max_records` bounds it absolutely -- see
+    //! `Tracker::enforce_cap`.
 
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};

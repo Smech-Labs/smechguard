@@ -139,19 +139,34 @@ service.
 : How often to write while running, which bounds what an unclean shutdown
   costs. `0` writes only on exit. Default `"15m"`.
 
+`max_records` = *integer*
+: Ceiling on tracked addresses, applied separately to tracked networks. `0`
+  means unlimited. Default `25000`.
+
+  Retention bounds how *long* a record lives, not how many there are: a hard
+  enough scan produces arbitrarily many distinct addresses inside one
+  `escalate.forget` window. This is the backstop. When it is reached, the least
+  valuable records go first -- never-banned before banned, then fewer offenses,
+  then less time left -- and flagger(8) logs that it has started doing so.
+
+  Raise it if you would rather keep the history and pay the size; lower
+  `escalate.forget` if you would rather have fewer records to begin with.
+
 The file is TOML and can be read directly. It stores time *remaining* rather
 than timestamps, so downtime is subtracted on load and anything that ran out
 while flagger(8) was not running does not come back. A missing, corrupt or
 future-version file is a warning and an empty tracker, never a refusal to
 start.
 
-Size is roughly 170 bytes per tracked address, and the number of addresses is
-bounded by retention rather than by traffic: a banned one is held for its ban
-plus `escalate.forget`, and one merely scored for `expires`. With the defaults
-that is a fourteen-day window for banned addresses. Ten thousand of them is
-about 1.7 MB, which takes well under a second to read at startup; a hundred
-thousand is about 17 MB and several seconds. Shorten `escalate.forget` on a
-heavily scanned host if that matters.
+Size is roughly 170 bytes per tracked address, so the default `max_records` of
+25000 caps the file at about 4 MB and its load at under two seconds. For scale,
+ten thousand addresses is about 1.7 MB and a hundred thousand about 17 MB,
+taking some seconds to read at startup -- which is why the cap exists.
+
+Below the cap, the number of addresses is bounded by retention rather than by
+traffic: a banned one is held for its ban plus `escalate.forget`, one merely
+scored for `expires`. With the defaults that is a fourteen-day window for
+banned addresses.
 
 Bans still in force are pushed back into the firewall at startup, before the
 service reports itself ready.

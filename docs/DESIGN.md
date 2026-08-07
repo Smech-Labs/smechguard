@@ -591,6 +591,16 @@ it has left, and those go into the set before `READY=1` is sent -- so an address
 banned before the restart is still banned the moment flagger starts filtering
 again.
 
+**Growth is capped, not merely aged.** Retention bounds how long a record lives,
+not how many exist: a hard enough scan yields arbitrarily many distinct
+addresses inside one `forget` window, and both the in-memory table and the file
+would grow without limit. `state.max_records` is the backstop, enforced in
+`prune` so it bounds memory as well as the file. Eviction is by value --
+never-banned before banned, then fewer offenses, then less time left -- because
+dropping a record with a live ban loses a ban that is currently in the firewall.
+At ~170 bytes per address the 25000 default is about 4 MB and under two seconds
+to load.
+
 The cache is an optimisation, never a requirement: missing, unreadable, corrupt,
 or from a future `version` are all a warning and an empty tracker. The
 alternative -- refusing to start because a cache file is bad -- would leave the

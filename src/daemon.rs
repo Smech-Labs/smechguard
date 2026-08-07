@@ -31,13 +31,26 @@ pub struct Daemon<B: Backend> {
     /// Fields any group filters on, read once per entry.
     fields: Vec<String>,
     bans: u64,
+    /// Edge-triggered, so a host that sits permanently at the cap says so once
+    /// rather than every poll.
+    at_cap: bool,
 }
 
 impl<B: Backend> Daemon<B> {
     pub fn new(cfg: Config, rules: RuleSet, backend: B, dry_run: bool) -> Daemon<B> {
         let tracker = Tracker::from_config(&cfg);
         let fields = rules.fields();
-        Daemon { cfg, rules, tracker, backend, dry_run, last_timestamp: 0, fields, bans: 0 }
+        Daemon {
+            cfg,
+            rules,
+            tracker,
+            backend,
+            dry_run,
+            last_timestamp: 0,
+            fields,
+            bans: 0,
+            at_cap: false,
+        }
     }
 
     /// Score one message. Returns the actions taken, for tests.
@@ -140,6 +153,10 @@ impl<B: Backend> Daemon<B> {
 
         let now = Instant::now();
         self.tracker.restore(snap, now);
+        // Apply the cap straight away: a file written under a larger limit
+        // must not put the table over it for a whole poll interval, and an
+        // evicted record must not then be pushed back into the firewall.
+        self.tracker.prune(now);
 
         let live = self.tracker.active_bans(now);
         if live.is_empty() || self.dry_run {
@@ -263,7 +280,17 @@ impl<B: Backend> Daemon<B> {
                 }
             }
 
-            self.tracker.prune(Instant::now());
+            let evicted = self.tracker.prune(Instant::now());
+            if evicted > 0 && !self.at_cap {
+                self.at_cap = true;
+                logwarn!(
+                    "state.max_records ({}) reached; dropping the least valuable \
+                     records first. Raise it, or shorten escalate.forget",
+                    self.cfg.state.max_records
+                );
+            } else if evicted == 0 {
+                self.at_cap = false;
+            }
 
             if let Some(period) = watchdog {
                 if last_ping.elapsed() >= period {

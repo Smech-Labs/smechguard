@@ -183,6 +183,13 @@ pub struct State {
     /// How often to write while running, insuring against an unclean shutdown.
     /// Zero saves only on exit.
     pub interval: Duration,
+    /// Ceiling on tracked addresses, and separately on tracked networks.
+    ///
+    /// Retention alone bounds how *long* a record lives, not how many there
+    /// are: a hard enough scan produces arbitrarily many distinct addresses
+    /// inside one `escalate.forget` window, and the file is read synchronously
+    /// at startup. This is the backstop. Zero means unlimited.
+    pub max_records: usize,
 }
 
 impl Default for State {
@@ -190,6 +197,8 @@ impl Default for State {
         State {
             path: "/var/lib/flagger/state.toml".into(),
             interval: Duration::from_secs(900),
+            // ~4 MB and under two seconds to load; see flagger.toml(5).
+            max_records: 25_000,
         }
     }
 }
@@ -289,6 +298,7 @@ struct RawSubnet {
 struct RawState {
     path: Option<PathBuf>,
     interval: Option<duration::Spec>,
+    max_records: Option<usize>,
 }
 
 #[derive(Deserialize, Default)]
@@ -383,6 +393,7 @@ impl Config {
                 Some(ref r) => resolve(r, path, "state.interval")?,
                 None => d.state.interval,
             },
+            max_records: rst.max_records.unwrap_or(d.state.max_records),
         };
 
         let rp = raw.paths.unwrap_or_default();
@@ -511,7 +522,15 @@ impl Config {
             } else {
                 format!("every {}, and on exit", duration::format(self.state.interval))
             };
-            s.push_str(&format!("  state         {} ({every})\n", self.state.path.display()));
+            let cap = if self.state.max_records == 0 {
+                "no limit".to_string()
+            } else {
+                format!("max {} records", self.state.max_records)
+            };
+            s.push_str(&format!(
+                "  state         {} ({every}, {cap})\n",
+                self.state.path.display()
+            ));
         } else {
             s.push_str("  state         disabled: a restart forgets every score\n");
         }
@@ -700,8 +719,9 @@ allow = [
 ]
 
 [state]
-path     = "/var/lib/flagger/state.toml"
-interval = "15m"
+path        = "/var/lib/flagger/state.toml"
+interval    = "15m"
+max_records = 25000
 
 [escalate]
 factor = 2
