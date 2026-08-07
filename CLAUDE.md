@@ -17,11 +17,11 @@ iptables. Design: docs/DESIGN.md.
 
 ## Dependencies
 
-Five crates, all already packaged in ~/git/urlinux -- adding a sixth means a new
-recipe there, so do not add one without saying so.
+Six crates, all already packaged in ~/git/urlinux -- adding a seventh means a
+new recipe there, so do not add one without saying so.
 
-`regex` 1, `toml` 0.8, `serde` 1, `lexopt` 0.3, `libc` 0.2. Plus `libsystemd`
-linked for sd-journal.
+`regex` 1, `toml` 0.8, `serde` 1, `lexopt` 0.3, `libc` 0.2, `rustix` 1. Plus
+`libsystemd` linked for sd-journal.
 
 ## Man pages
 
