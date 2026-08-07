@@ -674,8 +674,20 @@ flagger/
   tests/               integration tests over the pure core
 ```
 
-Section 8 of tallow.1 lives on: man pages stay authored in markdown and built
-with pandoc, so the source stays readable and the install produces real roff.
+Man pages are authored in markdown, as tallow's were, but the rendered roff is
+committed beside the source rather than generated at build time. That keeps the
+pages editable without making every builder and packager install a markdown
+converter -- which matters more here than usual, since the obvious converter is
+pandoc and pandoc is 200MB of Haskell. `make man` regenerates, `make man-check`
+fails if the committed roff has drifted from the markdown, and neither is on
+the path to a build.
+
+Converter choice is left open. The one that ought to fit is `mandown`: 1.3MB,
+pure Rust, so it needs no toolchain this project does not already have. It is
+unusable as of 1.1.0 because it emits literal backslashes into roff, which eats
+them -- 10 of the 12 regexes in flagger.rules(5) lose characters. The fix is
+one replacement in the right order; see
+contrib/mandown-escape-backslashes.patch.
 
 `Cargo.toml` mirrors ca-trust's release profile -- `panic = "abort"`, `strip`,
 `lto = "fat"`, `codegen-units = 1`.

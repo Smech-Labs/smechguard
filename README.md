@@ -52,16 +52,17 @@ banned 198.51.100.7 for 1h (offense 1)
 Building
 --------
 
-Needs a Rust toolchain (1.85 or newer), `libsystemd` headers to link sd-journal
-against, and pandoc to build the man pages.
+Needs a Rust toolchain (1.85 or newer) and `libsystemd` headers to link
+sd-journal against. Nothing else -- the man pages are committed as rendered
+roff, so building and packaging need no markdown converter.
 
 On Fedora:
 
-    sudo dnf install cargo systemd-devel pandoc
+    sudo dnf install cargo systemd-devel
 
 On Debian/Ubuntu:
 
-    sudo apt install cargo libsystemd-dev pandoc
+    sudo apt install cargo libsystemd-dev
 
 Then:
 
@@ -197,6 +198,10 @@ Documentation
 - `man flagger.toml` -- every configuration key
 - `man flagger.rules` -- the rule file format
 - `docs/DESIGN.md` -- why it is built this way, and what was learned porting it
+
+Pages are authored as markdown in `man/*.md` and the rendered roff is committed
+next to it, so only someone editing a page needs a converter. After editing,
+run `make man` and commit both; `make man-check` fails if they have drifted.
 
 
 Testing

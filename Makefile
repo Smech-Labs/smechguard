@@ -19,13 +19,15 @@ RULESDIR ?= $(PREFIX)/share/$(NAME)/rules.d
 
 CARGO   ?= cargo
 INSTALL ?= install
-PANDOC  ?= pandoc
+# Only needed to *regenerate* man pages, never to build or install them.
+MD2MAN       ?= pandoc
+MD2MAN_FLAGS ?= -s -t man
 DISTDIR ?= dist
 TARBALL := $(DISTDIR)/$(NAME)-$(VERSION).tar.zst
 
 MANPAGES := man/flagger.8 man/flagger.toml.5 man/flagger.rules.5
 
-.PHONY: all build test clippy clean install man man-read version version-check \
+.PHONY: all build test clippy clean install man man-check man-read version version-check \
         dist distcheck help
 
 all: build
@@ -41,23 +43,57 @@ clippy:
 
 clean:
 	$(CARGO) clean
-	rm -rf $(DISTDIR) $(MANPAGES)
+	rm -rf $(DISTDIR)
 
 # --- man pages --------------------------------------------------------------
 #
-# Authored in markdown and rendered with pandoc, as tallow did: the source stays
-# readable and reviewable, the install ships real roff.
+# Authored in markdown, and the rendered roff is committed alongside it. So
+# building, testing and packaging flagger need no markdown converter at all --
+# only whoever edits a page does, and only then.
+#
+# The converter is deliberately not pinned to one tool, because the obvious
+# choice is heavy and the light choice is not fixed yet:
+#
+#   pandoc      correct, but 200MB of Haskell for three files
+#   go-md2man   correct, 3MB of Go            make man MD2MAN=go-md2man
+#   mandown     1.3MB and pure Rust, but 1.1.0 emits raw backslashes into
+#               roff, so a documented `\d+` renders as `+` -- 10 of the 12
+#               patterns in flagger.rules(5) lose characters. One-line fix in
+#               contrib/mandown-escape-backslashes.patch; once that is
+#               upstream this is the tool to use, since it is the only one
+#               that needs no toolchain this project does not already have.
+#
+# Whichever is used, check the result: `make man-check` and `make man-read`.
 
-man: $(MANPAGES)
+man:
+	@command -v $(MD2MAN) >/dev/null 2>&1 || { \
+		echo "$(MD2MAN) not found. It is only needed to regenerate man pages;" >&2; \
+		echo "the rendered pages are committed, so builds do not require it." >&2; \
+		exit 1; }
+	@for p in $(MANPAGES); do \
+		echo "$(MD2MAN) $$p.md -> $$p"; \
+		if [ "$(MD2MAN)" = "go-md2man" ]; then \
+			$(MD2MAN) -in $$p.md -out $$p || exit 1; \
+		else \
+			$(MD2MAN) $(MD2MAN_FLAGS) $$p.md -o $$p || exit 1; \
+		fi; \
+	done
 
-man/%.8: man/%.8.md
-	$(PANDOC) -s -t man $< -o $@
-
-man/%.5: man/%.5.md
-	$(PANDOC) -s -t man $< -o $@
+# Fail if the committed roff no longer matches the markdown it came from --
+# the failure mode of committing generated files is forgetting to regenerate.
+man-check:
+	@command -v $(MD2MAN) >/dev/null 2>&1 || { echo "skipping: $(MD2MAN) not found"; exit 0; }
+	@tmp=$$(mktemp -d) || exit 1; \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	for p in $(MANPAGES); do \
+		$(MD2MAN) $(MD2MAN_FLAGS) $$p.md -o "$$tmp/$$(basename $$p)" || exit 1; \
+		diff -u "$$p" "$$tmp/$$(basename $$p)" || { \
+			echo "$$p is stale; run: make man" >&2; exit 1; }; \
+	done; \
+	echo "man pages are in sync with their markdown"
 
 # Read them before shipping them.
-man-read: man
+man-read:
 	@for p in $(MANPAGES); do man -l $$p || exit 1; done
 
 # --- install ----------------------------------------------------------------
@@ -65,7 +101,7 @@ man-read: man
 # Units, rules and man pages are installed only once they exist, so this target
 # stays usable while the tree is still being built out.
 
-install: build man
+install: build
 	$(INSTALL) -D -m 0755 target/release/$(NAME) $(DESTDIR)$(BINDIR)/$(NAME)
 	$(INSTALL) -D -m 0644 COPYING $(DESTDIR)$(DOCDIR)/COPYING
 	@test -f README.md && \
@@ -128,8 +164,9 @@ help:
 	@echo "  test           cargo test"
 	@echo "  clippy         lint, warnings as errors"
 	@echo "  install        DESTDIR/PREFIX install: binary, rules, units, man"
-	@echo "  man            render the man pages with pandoc"
-	@echo "  man-read       render them and page through each one"
+	@echo "  man            regenerate man pages from markdown (maintainer only)"
+	@echo "  man-check      fail if the committed roff is stale"
+	@echo "  man-read       page through each rendered page"
 	@echo "  version        print the manifest version"
 	@echo "  version-check  assert the built binary agrees with the manifest"
 	@echo "  dist           $(TARBALL) + .sha256"
