@@ -19,10 +19,13 @@ RULESDIR ?= $(PREFIX)/share/$(NAME)/rules.d
 
 CARGO   ?= cargo
 INSTALL ?= install
+PANDOC  ?= pandoc
 DISTDIR ?= dist
 TARBALL := $(DISTDIR)/$(NAME)-$(VERSION).tar.zst
 
-.PHONY: all build test clippy clean install version version-check \
+MANPAGES := man/flagger.8 man/flagger.toml.5 man/flagger.rules.5
+
+.PHONY: all build test clippy clean install man man-read version version-check \
         dist distcheck help
 
 all: build
@@ -38,14 +41,31 @@ clippy:
 
 clean:
 	$(CARGO) clean
-	rm -rf $(DISTDIR)
+	rm -rf $(DISTDIR) $(MANPAGES)
+
+# --- man pages --------------------------------------------------------------
+#
+# Authored in markdown and rendered with pandoc, as tallow did: the source stays
+# readable and reviewable, the install ships real roff.
+
+man: $(MANPAGES)
+
+man/%.8: man/%.8.md
+	$(PANDOC) -s -t man $< -o $@
+
+man/%.5: man/%.5.md
+	$(PANDOC) -s -t man $< -o $@
+
+# Read them before shipping them.
+man-read: man
+	@for p in $(MANPAGES); do man -l $$p || exit 1; done
 
 # --- install ----------------------------------------------------------------
 #
 # Units, rules and man pages are installed only once they exist, so this target
 # stays usable while the tree is still being built out.
 
-install: build
+install: build man
 	$(INSTALL) -D -m 0755 target/release/$(NAME) $(DESTDIR)$(BINDIR)/$(NAME)
 	$(INSTALL) -D -m 0644 COPYING $(DESTDIR)$(DOCDIR)/COPYING
 	@test -f README.md && \
@@ -108,6 +128,8 @@ help:
 	@echo "  test           cargo test"
 	@echo "  clippy         lint, warnings as errors"
 	@echo "  install        DESTDIR/PREFIX install: binary, rules, units, man"
+	@echo "  man            render the man pages with pandoc"
+	@echo "  man-read       render them and page through each one"
 	@echo "  version        print the manifest version"
 	@echo "  version-check  assert the built binary agrees with the manifest"
 	@echo "  dist           $(TARBALL) + .sha256"

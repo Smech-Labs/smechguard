@@ -789,6 +789,71 @@ bantime = "10s"
         assert!(RuleSet::load(&[missing], true).is_err());
     }
 
+    /// The example rules in flagger.rules(5) have to actually work. A man page
+    /// that ships a pattern which does not compile, or does not match the line
+    /// it claims to, is worse than one with no examples at all.
+    #[test]
+    fn the_documented_example_rules_compile_and_match() {
+        let nginx = ok(r#"
+[source]
+identifier = "nginx"
+
+[[rule]]
+score = 0.3
+ban   = "15s"
+regex = 'Primary script unknown.*client: %ip%,'
+"#);
+        let line = "FastCGI sent in stderr: \"Primary script unknown\" while reading \
+                    response header from upstream, client: 192.0.2.44, server: _";
+        assert_eq!(nginx.matches(line), vec![0], "the nginx example must match");
+        assert_eq!(
+            nginx.rules[0].extract(line),
+            Some("192.0.2.44".parse::<IpAddr>().unwrap())
+        );
+
+        let postfix = ok(r#"
+[source]
+unit = "postfix.service"
+
+[[rule]]
+score = 0.4
+regex = 'warning: unknown\[%ip%\]: SASL LOGIN authentication failed'
+"#);
+        let line = "warning: unknown[203.0.113.9]: SASL LOGIN authentication failed: \
+                    UGFzc3dvcmQ6";
+        assert_eq!(postfix.matches(line), vec![0], "the postfix example must match");
+        assert_eq!(
+            postfix.rules[0].extract(line),
+            Some("203.0.113.9".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(
+            postfix.source.journal_matches(),
+            vec!["_SYSTEMD_UNIT=postfix.service"]
+        );
+    }
+
+    /// flagger.rules(5) documents the tallow-to-flagger conversion with a
+    /// worked example; the result of that conversion must parse and match.
+    #[test]
+    fn the_documented_tallow_conversion_works() {
+        let g = ok(r#"
+[source]
+identifier = "sshd"
+
+[[rule]]
+score = 0.2
+ban   = "10s"
+regex = 'Invalid user .* from %ip% port \d+'
+"#);
+        let line = "Invalid user admin from 192.0.2.10 port 55232";
+        assert_eq!(g.matches(line), vec![0]);
+        assert_eq!(g.rules[0].ban, Some(Duration::from_secs(10)));
+        assert_eq!(
+            g.rules[0].extract(line),
+            Some("192.0.2.10".parse::<IpAddr>().unwrap())
+        );
+    }
+
     #[test]
     fn expansion_is_literal_elsewhere() {
         // %ip% is the only macro; anything else with percent signs is left alone.

@@ -328,6 +328,39 @@ mod tests {
         assert!(matches!(e, Error::Status { .. }));
     }
 
+    /// flagger.toml(5) tells an admin running `manage_rules = false` exactly
+    /// what to create by hand. If that drifts from what the daemon builds, the
+    /// documented ruleset silently stops matching the one the code expects --
+    /// so the page is checked against the code rather than trusted.
+    #[test]
+    fn the_documented_manual_setup_matches_what_we_send() {
+        let page = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("man/flagger.toml.5.md"),
+        )
+        .expect("man page must be present");
+
+        let documented: Vec<&str> = page
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("add "))
+            .collect();
+        assert!(!documented.is_empty(), "no nft commands found in the man page");
+
+        // The daemon additionally flushes the chain, which a hand-built ruleset
+        // being created once does not need.
+        let batch = nft(true).batch();
+        let emitted: Vec<&str> = batch
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("add "))
+            .collect();
+
+        assert_eq!(
+            documented, emitted,
+            "man/flagger.toml.5.md and Nft::batch() disagree"
+        );
+    }
+
     #[test]
     fn error_display_includes_stderr() {
         let e = Error::Status {
