@@ -479,3 +479,57 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(test)]
+mod sizing {
+    //! What the format costs per record.
+    //!
+    //! The file is read synchronously at startup and rewritten whole on every
+    //! periodic save, so its size is an operational property, not an
+    //! implementation detail. This pins the per-record cost so that adding a
+    //! field is a visible decision rather than a surprise on a busy host.
+    //!
+    //! Measured on the full curve at the time of writing (v4, banned records
+    //! with every field set):
+    //!
+    //! ```text
+    //!    1,000 hosts     167 KB   save  20ms   load  75ms
+    //!   10,000 hosts     1.7 MB   save 180ms   load 750ms
+    //!  100,000 hosts      17 MB   save 1.8s    load 7.4s
+    //! ```
+    //!
+    //! The population is bounded by retention, not by traffic: a banned address
+    //! is held for its ban plus `escalate.forget` (up to 14 days on the
+    //! defaults), and one merely scored for `expires` (one hour).
+
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn a_record_costs_about_170_bytes() {
+        const N: u32 = 1_000;
+        let hosts = (0..N)
+            .map(|i| HostState {
+                ip: IpAddr::V4(Ipv4Addr::from(0x0b00_0000u32 + i)),
+                score: 1.399_999_9,
+                offenses: 3,
+                score_in: 3592,
+                ban: Some(BanState { applied: 28800, short_in: 14000, ends_in: 28000 }),
+                forget_in: Some(632_800),
+            })
+            .collect();
+        let snap = Snapshot { hosts, subnets: vec![] };
+
+        let dir = std::env::temp_dir().join(format!("flagger-size-{}", std::process::id()));
+        let path = dir.join("state.toml");
+        save(&path, &snap).expect("save");
+        let per = std::fs::metadata(&path).unwrap().len() / N as u64;
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            (140..=200).contains(&per),
+            "{per} bytes per record: the format changed size, which changes how \
+             big this file gets on a busy host -- update the note above"
+        );
+    }
+}

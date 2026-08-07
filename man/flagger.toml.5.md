@@ -145,6 +145,14 @@ while flagger(8) was not running does not come back. A missing, corrupt or
 future-version file is a warning and an empty tracker, never a refusal to
 start.
 
+Size is roughly 170 bytes per tracked address, and the number of addresses is
+bounded by retention rather than by traffic: a banned one is held for its ban
+plus `escalate.forget`, and one merely scored for `expires`. With the defaults
+that is a fourteen-day window for banned addresses. Ten thousand of them is
+about 1.7 MB, which takes well under a second to read at startup; a hundred
+thousand is about 17 MB and several seconds. Shorten `escalate.forget` on a
+heavily scanned host if that matters.
+
 Bans still in force are pushed back into the firewall at startup, before the
 service reports itself ready.
 
