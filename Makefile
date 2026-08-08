@@ -21,7 +21,9 @@ CARGO   ?= cargo
 INSTALL ?= install
 # Only needed to *regenerate* man pages, never to build or install them.
 MD2MAN       ?= pandoc
-MD2MAN_FLAGS ?= -s -t man
+# -smart: this tree is ASCII, so `--` must stay two hyphens and an apostrophe
+# must stay an apostrophe, not become an en dash and a right single quote.
+MD2MAN_FLAGS ?= -s -t man -f markdown-smart
 DISTDIR ?= dist
 TARBALL := $(DISTDIR)/$(NAME)-$(VERSION).tar.zst
 

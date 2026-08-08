@@ -36,39 +36,39 @@ rules can be developed and verified without root, without the journal, and
 without touching the firewall.
 
 `--check`
-: Parse `flagger.toml` and every rule file, print the resolved configuration
-  and rule inventory, and exit. Exits non-zero if anything fails to parse or if
-  no rules were loaded. This is what to run after editing configuration and
-  before restarting the service.
+:   Parse `flagger.toml` and every rule file, print the resolved configuration
+    and rule inventory, and exit. Exits non-zero if anything fails to parse or if
+    no rules were loaded. This is what to run after editing configuration and
+    before restarting the service.
 
 `--test` *LINE*
-: Report every rule that matches *LINE*, the score and ban each carries, the
-  address extracted, and the pattern as written in its file. See EXIT STATUS.
+:   Report every rule that matches *LINE*, the score and ban each carries, the
+    address extracted, and the pattern as written in its file. See EXIT STATUS.
 
 ## OPTIONS
 
 `--config` *PATH*
-: Read configuration from *PATH* instead of `/etc/flagger/flagger.toml`. A
-  missing default config is not an error and yields built-in defaults; a
-  missing *PATH* named here is an error, because you asked for it by name.
+:   Read configuration from *PATH* instead of `/etc/flagger/flagger.toml`. A
+    missing default config is not an error and yields built-in defaults; a
+    missing *PATH* named here is an error, because you asked for it by name.
 
 `--rules-dir` *DIR*
-: Read rules from *DIR*. May be given more than once; directories are searched
-  in order and a file name seen in a later directory replaces the same file
-  name from an earlier one. Giving this at all replaces the default search
-  path entirely.
+:   Read rules from *DIR*. May be given more than once; directories are searched
+    in order and a file name seen in a later directory replaces the same file
+    name from an earlier one. Giving this at all replaces the default search
+    path entirely.
 
 `--dry-run`
-: Score messages and log every decision, but never create firewall rules, ban
-  anything, or tear anything down. State is still read and written. Use this
-  to find out what `flagger` would have done to your users before letting it
-  do it.
+:   Score messages and log every decision, but never create firewall rules, ban
+    anything, or tear anything down. State is still read and written. Use this
+    to find out what `flagger` would have done to your users before letting it
+    do it.
 
 `-V`, `--version`
-: Print the version and exit.
+:   Print the version and exit.
 
 `-h`, `--help`
-: Print usage and exit.
+:   Print usage and exit.
 
 ## EXIT STATUS
 
@@ -78,27 +78,27 @@ In daemon and `--check` mode, `0` on success and `1` on failure.
 around it:
 
 `0`
-: A rule matched and extracted a valid address.
+:   A rule matched and extracted a valid address.
 
 `1`
-: No rule matched the line. An ordinary answer, not necessarily a fault.
+:   No rule matched the line. An ordinary answer, not necessarily a fault.
 
 `2`
-: A rule matched but what it captured is not an IP address. This is a bug in
-  that rule -- its pattern is matching text it should not.
+:   A rule matched but what it captured is not an IP address. This is a bug in
+    that rule -- its pattern is matching text it should not.
 
 ## SIGNALS
 
 `SIGTERM`, `SIGINT`
-: Remove the firewall rules created at startup, write the state file, and
-  exit. Existing bans are lost from the firewall on a clean shutdown, but are
-  restored from the state file when `flagger` starts again.
+:   Remove the firewall rules created at startup, write the state file, and
+    exit. Existing bans are lost from the firewall on a clean shutdown, but are
+    restored from the state file when `flagger` starts again.
 
 `SIGUSR1`
-: Write the tracking table to the journal: every address being watched, its
-  score, its offense count, how long any ban has left, and the neighbourhood
-  it belongs to, followed by the per-subnet ban counts. Unlike tallow(1), this
-  works in ordinary builds.
+:   Write the tracking table to the journal: every address being watched, its
+    score, its offense count, how long any ban has left, and the neighbourhood
+    it belongs to, followed by the per-subnet ban counts. Unlike tallow(1), this
+    works in ordinary builds.
 
 ## HOW SCORING WORKS
 
@@ -148,19 +148,19 @@ requirements, and the shipped unit drops everything else.
 ## FILES
 
 `/etc/flagger/flagger.toml`
-: Configuration. Optional. See flagger.toml(5).
+:   Configuration. Optional. See flagger.toml(5).
 
 `/etc/flagger/rules.d/*.toml`
-: Local rules, and overrides of shipped ones by file name.
+:   Local rules, and overrides of shipped ones by file name.
 
 `/usr/share/flagger/rules.d/*.toml`
-: Rules shipped with the package. Do not edit these; a file of the same name
-  under `/etc` replaces one here entirely.
+:   Rules shipped with the package. Do not edit these; a file of the same name
+    under `/etc` replaces one here entirely.
 
 `/var/lib/flagger/state.toml`
-: Scores, offense counts and per-network history, so a restart or a reboot
-  does not hand every offender a clean slate. Written on exit and periodically
-  while running. Losing this file costs accuracy, not correctness.
+:   Scores, offense counts and per-network history, so a restart or a reboot
+    does not hand every offender a clean slate. Written on exit and periodically
+    while running. Losing this file costs accuracy, not correctness.
 
 ## EXAMPLES
 

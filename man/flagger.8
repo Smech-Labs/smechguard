@@ -5,20 +5,20 @@
 Ban hosts that abuse services, by watching the systemd journal.
 .SS SYNOPSIS
 \f[CR]flagger\f[R] [\f[CR]\-\-config\f[R] \f[I]PATH\f[R]]
-[\f[CR]\-\-rules\-dir\f[R] \f[I]DIR\f[R]]\&...
+[\f[CR]\-\-rules\-dir\f[R] \f[I]DIR\f[R]]...
 [\f[CR]\-\-dry\-run\f[R]]
 .PP
 \f[CR]flagger \-\-check\f[R] [\f[CR]\-\-config\f[R] \f[I]PATH\f[R]]
-[\f[CR]\-\-rules\-dir\f[R] \f[I]DIR\f[R]]\&...
+[\f[CR]\-\-rules\-dir\f[R] \f[I]DIR\f[R]]...
 .PP
 \f[CR]flagger \-\-test\f[R] \f[I]LINE\f[R] [\f[CR]\-\-rules\-dir\f[R]
-\f[I]DIR\f[R]]\&...
+\f[I]DIR\f[R]]...
 .SS DESCRIPTION
 \f[CR]flagger\f[R] attaches to the systemd journal, filters it down to
 the services its rules care about, and matches each message against a
 set of regular expressions.
 A match extracts the source IP address and adds a score to that
-address\[cq]s running total.
+address\[aq]s running total.
 When the total reaches 1.0 the address is added to an nftables set, and
 packets from it are dropped until the set entry expires.
 .PP
@@ -90,7 +90,7 @@ An ordinary answer, not necessarily a fault.
 .TP
 \f[CR]2\f[R]
 A rule matched but what it captured is not an IP address.
-This is a bug in that rule \[en] its pattern is matching text it should
+This is a bug in that rule \-\- its pattern is matching text it should
 not.
 .SS SIGNALS
 .TP
@@ -107,10 +107,10 @@ neighbourhood it belongs to, followed by the per\-subnet ban counts.
 Unlike tallow(1), this works in ordinary builds.
 .SS HOW SCORING WORKS
 Each rule carries a \f[CR]score\f[R].
-Every match adds that score to the address\[cq]s total, and reaching 1.0
+Every match adds that score to the address\[aq]s total, and reaching 1.0
 issues a ban.
 Several rules may match one message, in which case their scores all
-apply \[en] an sshd root password failure matches both the general
+apply \-\- an sshd root password failure matches both the general
 failure rule and the root\-specific one.
 .PP
 A rule may also carry \f[CR]ban\f[R], which drops the address for a
@@ -125,10 +125,10 @@ Ban length starts at \f[CR]expires\f[R] and multiplies by
 An address is forgotten \f[CR]escalate.forget\f[R] after its last ban
 ended, at which point the ladder resets.
 .PP
-Offenders are also aggregated by network \[en] IPv4 \f[CR]/24\f[R] and
+Offenders are also aggregated by network \-\- IPv4 \f[CR]/24\f[R] and
 IPv6 \f[CR]/64\f[R] by default.
 Bans already earned in a network both scale the score of anything else
-in it and add rungs to that address\[cq]s ladder, so a first offense
+in it and add rungs to that address\[aq]s ladder, so a first offense
 next to three banned neighbours is banned as if it were a fourth
 offense.
 This never bans an address that has done nothing itself: the penalty is
@@ -219,7 +219,7 @@ It does not protect against a password guess that succeeds.
 By itself it is a program whose entire function is to create a denial of
 service.
 Deployed on a host whose legitimate users connect from many changing
-addresses, it will eventually lock one of them out \[en] a mistyped
+addresses, it will eventually lock one of them out \-\- a mistyped
 username is enough.
 Use \f[CR]allow\f[R] in flagger.toml(5) for addresses that must never be
 banned, and \f[CR]\-\-dry\-run\f[R] before trusting it with a service

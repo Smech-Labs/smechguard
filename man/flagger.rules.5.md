@@ -50,14 +50,14 @@ rules are tested against. Rules are scoped to their source: a pattern in this
 file is never tested against a message from a different service.
 
 `identifier` = *string* | \[ *string*, ... ]
-: Match `SYSLOG_IDENTIFIER`. The usual choice.
+:   Match `SYSLOG_IDENTIFIER`. The usual choice.
 
 `unit` = *string* | \[ *string*, ... ]
-: Match `_SYSTEMD_UNIT`, e.g. `"dovecot.service"`.
+:   Match `_SYSTEMD_UNIT`, e.g. `"dovecot.service"`.
 
 `match` = { *FIELD* = *value*, ... }
-: Match arbitrary journal fields. See systemd.journal-fields(7). Values may be
-  a string or a list of strings.
+:   Match arbitrary journal fields. See systemd.journal-fields(7). Values may be
+    a string or a list of strings.
 
 Several values for one field are OR'd. Several *fields* in one `match` are
 AND'd, so `{ SYSLOG_IDENTIFIER = "sshd", _UID = "0" }` requires both. Different
@@ -67,18 +67,18 @@ selecting on `identifier` both work at once.
 ## \[\[rule]]
 
 `score` = *float*
-: Added to the address's running total on every match. Must be greater than
-  zero. When the total reaches 1.0 the address is banned. Required.
+:   Added to the address's running total on every match. Must be greater than
+    zero. When the total reaches 1.0 the address is banned. Required.
 
 `regex` = *string*
-: The pattern, tested against the message text. `MESSAGE=` is implicit --
-  unlike tallow(1), do not write it. Required.
+:   The pattern, tested against the message text. `MESSAGE=` is implicit --
+    unlike tallow(1), do not write it. Required.
 
 `ban` = *duration*
-: If present, every match also drops the address for this long, immediately,
-  regardless of the score. This is a throttle: it fires each time, does not
-  touch the score, and never counts as an offense for escalation purposes.
-  Optional; omit it for score-only rules.
+:   If present, every match also drops the address for this long, immediately,
+    regardless of the score. This is a throttle: it fires each time, does not
+    touch the score, and never counts as an offense for escalation purposes.
+    Optional; omit it for score-only rules.
 
 Several rules in a file may match the same message, and all of them apply. This
 is how the shipped sshd rules make a root password failure worth 0.7 -- 0.2 from

@@ -10,7 +10,7 @@ Rule files for flagger(8).
 .SS DESCRIPTION
 A rule file says which journal messages to look at and what to do about
 them.
-Each file names one source \[en] a service, essentially \[en] and lists
+Each file names one source \-\- a service, essentially \-\- and lists
 the patterns that count against an address, with a score for each.
 .PP
 Both directories are read, \f[CR]/usr/share\f[R] first.
@@ -36,47 +36,47 @@ ban   = \[dq]10s\[dq]
 regex = \[aq]Invalid user .* from %ip% port \[rs]d+\[aq]
 .EE
 .PP
-Write patterns in TOML \f[I]literal\f[R] strings \[en] single quotes.
+Write patterns in TOML \f[I]literal\f[R] strings \-\- single quotes.
 Backslashes are then taken as written, so \f[CR]\[rs]d\f[R] stays
 \f[CR]\[rs]d\f[R].
 In double\-quoted strings you would have to double every one.
 .SS [source]
 Exactly one of the following, which selects the journal entries this
-file\[cq]s rules are tested against.
+file\[aq]s rules are tested against.
 Rules are scoped to their source: a pattern in this file is never tested
 against a message from a different service.
 .TP
-\f[CR]identifier\f[R] = \f[I]string\f[R] | [ \f[I]string\f[R], \&... ]
+\f[CR]identifier\f[R] = \f[I]string\f[R] | [ \f[I]string\f[R], ... ]
 Match \f[CR]SYSLOG_IDENTIFIER\f[R].
 The usual choice.
 .TP
-\f[CR]unit\f[R] = \f[I]string\f[R] | [ \f[I]string\f[R], \&... ]
-Match \f[CR]_SYSTEMD_UNIT\f[R],
-e.g.\ \f[CR]\[dq]dovecot.service\[dq]\f[R].
+\f[CR]unit\f[R] = \f[I]string\f[R] | [ \f[I]string\f[R], ... ]
+Match \f[CR]_SYSTEMD_UNIT\f[R], e.g.
+\f[CR]\[dq]dovecot.service\[dq]\f[R].
 .TP
-\f[CR]match\f[R] = { \f[I]FIELD\f[R] = \f[I]value\f[R], \&... }
+\f[CR]match\f[R] = { \f[I]FIELD\f[R] = \f[I]value\f[R], ... }
 Match arbitrary journal fields.
 See systemd.journal\-fields(7).
 Values may be a string or a list of strings.
 .PP
-Several values for one field are OR\[cq]d.\ Several \f[I]fields\f[R] in
-one \f[CR]match\f[R] are AND\[cq]d, so
+Several values for one field are OR\[aq]d.
+Several \f[I]fields\f[R] in one \f[CR]match\f[R] are AND\[aq]d, so
 \f[CR]{ SYSLOG_IDENTIFIER = \[dq]sshd\[dq], _UID = \[dq]0\[dq] }\f[R]
 requires both.
-Different files are always OR\[cq]d against each other, so a file
+Different files are always OR\[aq]d against each other, so a file
 selecting on \f[CR]unit\f[R] and one selecting on \f[CR]identifier\f[R]
 both work at once.
 .SS [[rule]]
 .TP
 \f[CR]score\f[R] = \f[I]float\f[R]
-Added to the address\[cq]s running total on every match.
+Added to the address\[aq]s running total on every match.
 Must be greater than zero.
 When the total reaches 1.0 the address is banned.
 Required.
 .TP
 \f[CR]regex\f[R] = \f[I]string\f[R]
 The pattern, tested against the message text.
-\f[CR]MESSAGE=\f[R] is implicit \[en] unlike tallow(1), do not write it.
+\f[CR]MESSAGE=\f[R] is implicit \-\- unlike tallow(1), do not write it.
 Required.
 .TP
 \f[CR]ban\f[R] = \f[I]duration\f[R]
@@ -89,7 +89,7 @@ Optional; omit it for score\-only rules.
 Several rules in a file may match the same message, and all of them
 apply.
 This is how the shipped sshd rules make a root password failure worth
-0.7 \[en] 0.2 from the general failure pattern plus 0.5 from the
+0.7 \-\- 0.2 from the general failure pattern plus 0.5 from the
 root\-specific one.
 .SS THE %ip% MACRO
 \f[CR]%ip%\f[R] expands to a capture group that matches an IPv4 or IPv6
@@ -102,9 +102,9 @@ regex = \[aq]Failed .* for .* from %ip% port \[rs]d+ ssh2\[aq]
 .PP
 It may appear only once in a pattern.
 What it captures is then parsed as an address, and that parse is what
-decides whether the match counts \[en] so the pattern does not have to
-be exact, and a rule can never feed the firewall something that is not
-an address.
+decides whether the match counts \-\- so the pattern does not have to be
+exact, and a rule can never feed the firewall something that is not an
+address.
 .PP
 A pattern may instead use its own capture group, in which case the group
 named \f[CR]ip\f[R] is used if there is one, otherwise the first group.
@@ -124,8 +124,8 @@ There is no backtracking, and therefore no lookaround
 (\f[CR](?=...)\f[R], \f[CR](?!...)\f[R]) and no backreferences
 (\f[CR]\[rs]1\f[R]).
 Matching is linear in the length of the message, so a rule cannot be
-written \[en] accidentally or otherwise \[en] that takes exponential
-time on hostile input.
+written \-\- accidentally or otherwise \-\- that takes exponential time
+on hostile input.
 None of the patterns ported from tallow(1) needed the missing features.
 .PP
 Patterns are matched anywhere in the message unless anchored with
@@ -145,7 +145,7 @@ sshd.toml:3   score 0.2   ban 10s   ip 192.0.2.10
 .PP
 Exit status is 0 if a rule matched and produced an address, 1 if nothing
 matched, and 2 if a rule matched but captured something that is not an
-address \[en] which means that rule\[cq]s pattern is too loose.
+address \-\- which means that rule\[aq]s pattern is too loose.
 .PP
 \f[CR]flagger \-\-check\f[R] parses every rule file and reports the
 inventory:

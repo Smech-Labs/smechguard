@@ -9,7 +9,7 @@ Configuration file for flagger(8).
 TOML.
 Every key is optional; the built\-in defaults run a working sshd setup,
 so an absent file is not an error.
-Rules live in separate files \[en] see flagger.rules(5).
+Rules live in separate files \-\- see flagger.rules(5).
 .PP
 Every key is validated.
 An unrecognised key, a misspelled one, or a value that does not parse is
@@ -28,7 +28,7 @@ A \f[CR]manage_rules\f[R] written under \f[CR][escalate]\f[R] becomes
 \f[CR]expires\f[R] = \f[I]duration\f[R]
 How long a score record lives, and how long a first offense is banned
 for.
-Later offenses multiply this \[en] see \f[CR][escalate]\f[R].
+Later offenses multiply this \-\- see \f[CR][escalate]\f[R].
 Default \f[CR]\[dq]1h\[dq]\f[R].
 .TP
 \f[CR]ipv6\f[R] = \f[CR]true\f[R] | \f[CR]false\f[R] | \f[CR]\[dq]auto\[dq]\f[R]
@@ -45,13 +45,14 @@ Set \f[CR]false\f[R] to manage the ruleset yourself; see MANUAL FIREWALL
 SETUP.
 Default \f[CR]true\f[R].
 .TP
-\f[CR]allow\f[R] = [ \f[I]cidr\f[R], \&... ]
+\f[CR]allow\f[R] = [ \f[I]cidr\f[R], ... ]
 Networks that are never banned.
 Entries are CIDR in either family; a bare address is a host route.
 Host bits below the prefix are masked off, and \f[CR]\-\-check\f[R]
 prints the masked form, so \f[CR]192.168.1.0/16\f[R] is shown back to
 you as \f[CR]192.168.0.0/16\f[R].
 An address here is never scored and never joins a neighbourhood.
+.RS
 .PP
 Default: \f[CR]127.0.0.0/8\f[R], \f[CR]::1/128\f[R],
 \f[CR]10.0.0.0/8\f[R], \f[CR]172.16.0.0/12\f[R],
@@ -60,15 +61,15 @@ Setting this replaces the defaults; include them if you still want them.
 .PP
 Note that tallow(1) used leftmost string matching here, so
 \f[CR]whitelist=10.\f[R] worked.
-That is not valid CIDR and is rejected \[en] write
-\f[CR]10.0.0.0/8\f[R].
+That is not valid CIDR and is rejected \-\- write \f[CR]10.0.0.0/8\f[R].
+.RE
 .SS DURATIONS
 Anywhere a \f[I]duration\f[R] is accepted, write a string with units:
 \f[CR]\[dq]30s\[dq]\f[R], \f[CR]\[dq]15m\[dq]\f[R],
 \f[CR]\[dq]1h\[dq]\f[R], \f[CR]\[dq]2h30m\[dq]\f[R].
 Units are \f[CR]s\f[R], \f[CR]m\f[R], \f[CR]h\f[R], \f[CR]d\f[R] and may
 be combined.
-A bare integer is read as seconds, so tallow(1)\[cq]s
+A bare integer is read as seconds, so tallow(1)\[aq]s
 \f[CR]expires=3600\f[R] still means an hour.
 .SS [escalate]
 Repeat offenders are banned for longer each time:
@@ -79,7 +80,7 @@ ttl(n) = min(expires * factor\[ha](n\-1), max)
 .TP
 \f[CR]factor\f[R] = \f[I]integer\f[R]
 Multiplier per further offense.
-\f[CR]1\f[R] disables escalation entirely, which is tallow(1)\[cq]s flat
+\f[CR]1\f[R] disables escalation entirely, which is tallow(1)\[aq]s flat
 behaviour.
 Default \f[CR]2\f[R].
 .TP
@@ -117,7 +118,7 @@ IPv6 aggregation width, \f[CR]0\f[R]..\f[CR]128\f[R].
 \f[CR]0\f[R] disables it.
 Default \f[CR]64\f[R], because a \f[CR]/64\f[R] is the standard single
 allocation.
-Per\-address tracking is close to useless against IPv6 \[en] an attacker
+Per\-address tracking is close to useless against IPv6 \-\- an attacker
 holding a \f[CR]/64\f[R] has more addresses than you will ever see, and
 each one looks new.
 .TP
@@ -132,7 +133,7 @@ Ceiling on the multiplier.
 Must be at least \f[CR]1.0\f[R].
 Default \f[CR]4.0\f[R].
 .PP
-An address\[cq]s own repeat offenses are not counted as its own bad
+An address\[aq]s own repeat offenses are not counted as its own bad
 neighbours, so a lone persistent bot escalates through its own ladder
 and no faster.
 .PP
@@ -146,7 +147,7 @@ one message: an sshd root password failure matches both the general
 failure rule (0.2) and the root\-specific one (0.5), for 0.7.
 One banned neighbour scales that to 1.05, so it crosses on the first
 message.
-That is intended \[en] a direct SSH attempt as root next door to a known
+That is intended \-\- a direct SSH attempt as root next door to a known
 offender does not get a second chance.
 Set \f[CR]multiplier = 0.25\f[R] if you want one.
 .SS [state]
@@ -170,18 +171,20 @@ Default \f[CR]\[dq]15m\[dq]\f[R].
 Ceiling on tracked addresses, applied separately to tracked networks.
 \f[CR]0\f[R] means unlimited.
 Default \f[CR]25000\f[R].
+.RS
 .PP
 Retention bounds how \f[I]long\f[R] a record lives, not how many there
 are: a hard enough scan produces arbitrarily many distinct addresses
 inside one \f[CR]escalate.forget\f[R] window.
 This is the backstop.
-When it is reached, the least valuable records go first \[en]
+When it is reached, the least valuable records go first \-\-
 never\-banned before banned, then fewer offenses, then less time left
-\[en] and flagger(8) logs that it has started doing so.
+\-\- and flagger(8) logs that it has started doing so.
 .PP
 Raise it if you would rather keep the history and pay the size; lower
 \f[CR]escalate.forget\f[R] if you would rather have fewer records to
 begin with.
+.RE
 .PP
 The file is TOML and can be read directly.
 It stores time \f[I]remaining\f[R] rather than timestamps, so downtime
@@ -194,7 +197,7 @@ Size is roughly 170 bytes per tracked address, so the default
 \f[CR]max_records\f[R] of 25000 caps the file at about 4 MB and its load
 at under two seconds.
 For scale, ten thousand addresses is about 1.7 MB and a hundred thousand
-about 17 MB, taking some seconds to read at startup \[en] which is why
+about 17 MB, taking some seconds to read at startup \-\- which is why
 the cap exists.
 .PP
 Below the cap, the number of addresses is bounded by retention rather
