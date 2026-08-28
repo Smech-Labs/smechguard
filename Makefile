@@ -29,19 +29,19 @@ TARBALL := $(DISTDIR)/$(NAME)-$(VERSION).tar.zst
 
 MANPAGES := man/flagger.8 man/flagger.toml.5 man/flagger.rules.5
 
-.PHONY: all build test clippy clean install man man-check man-read version version-check \
-        dist distcheck help
+.PHONY: all build test clippy clean install man man-check man-read \
+        version version-check bump tag dist distcheck help
 
 all: build
 
 build:
-	$(CARGO) build --release
+	$(CARGO) build --release --locked
 
 test:
-	$(CARGO) test
+	$(CARGO) test --locked
 
 clippy:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --locked --all-targets -- -D warnings
 
 clean:
 	$(CARGO) clean
@@ -128,6 +128,9 @@ install: build
 version:
 	@echo $(VERSION)
 
+# The 0.0.2 boot-manager release shipped a manifest whose package still pinned
+# the previous version, so the binary and the tag disagreed. Cutting a tag goes
+# through the built binary now and refuses when they differ.
 version-check: build
 	@got=$$(./target/release/$(NAME) --version); \
 	want="$(NAME) $(VERSION)"; \
@@ -136,6 +139,36 @@ version-check: build
 		exit 1; \
 	fi; \
 	echo "$$got"
+
+# make bump NEW=x.y.z -- edit the version and commit it. Tag after.
+#
+# Cargo.lock carries the version too, and it is tracked because it is what
+# rust_plan reads to compute the lock closure. Bumping only Cargo.toml leaves
+# the lock a version behind, and every --locked build then refuses to run --
+# including distcheck, so the breakage would surface at release time. `cargo
+# metadata` re-resolves and rewrites the lock without compiling anything.
+bump:
+	@test -n "$(NEW)" || { echo "usage: make bump NEW=<version>" >&2; exit 1; }
+	@git diff --quiet -- Cargo.toml Cargo.lock \
+		|| { echo "Cargo.toml or Cargo.lock has uncommitted changes" >&2; exit 1; }
+	sed -i 's/^version = "$(VERSION)"$$/version = "$(NEW)"/' Cargo.toml
+	$(CARGO) metadata --format-version 1 --offline >/dev/null
+	$(MAKE) --no-print-directory version | grep -qx '$(NEW)' \
+		|| { echo "bump did not take; check Cargo.toml" >&2; exit 1; }
+	git commit -m "release: $(NEW)" Cargo.toml Cargo.lock
+	@echo "now: make test && make tag"
+
+# Tags are the bare version, no `v` prefix. That string is not cosmetic: the
+# packaging recipe fetches <forge>/archive/<tag>.tar.gz, so the tag name is
+# half the source URL.
+tag: version-check
+	@git diff --quiet && git diff --cached --quiet \
+		|| { echo "working tree is dirty; commit first" >&2; exit 1; }
+	@if git rev-parse -q --verify refs/tags/$(VERSION) >/dev/null; then \
+		echo "tag $(VERSION) already exists" >&2; exit 1; \
+	fi
+	git tag -a $(VERSION) -m "release: $(VERSION)"
+	@echo "tagged $(VERSION); next: make dist"
 
 # git archive, so the tarball is exactly the committed tree and is byte-identical
 # for anyone re-rolling it from the same commit.
@@ -162,8 +195,8 @@ FORCE:
 help:
 	@echo "flagger $(VERSION)"
 	@echo
-	@echo "  build          cargo build --release"
-	@echo "  test           cargo test"
+	@echo "  build          cargo build --release --locked"
+	@echo "  test           cargo test --locked"
 	@echo "  clippy         lint, warnings as errors"
 	@echo "  install        DESTDIR/PREFIX install: binary, rules, units, man"
 	@echo "  man            regenerate man pages from markdown (maintainer only)"
@@ -171,6 +204,8 @@ help:
 	@echo "  man-read       page through each rendered page"
 	@echo "  version        print the manifest version"
 	@echo "  version-check  assert the built binary agrees with the manifest"
+	@echo "  bump NEW=x.y.z bump the version and commit it, lock included"
+	@echo "  tag            annotated tag $(VERSION), clean tree only"
 	@echo "  dist           $(TARBALL) + .sha256"
 	@echo "  distcheck      unpack the tarball elsewhere and run the suite"
 	@echo "  clean          cargo clean, remove $(DISTDIR)/"
