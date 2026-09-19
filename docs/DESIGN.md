@@ -665,7 +665,7 @@ flagger/
   README.md
   COPYING              GPL-3.0-or-later
   docs/DESIGN.md       this file
-  man/flagger.8.md     pandoc -> flagger.8
+  man/flagger.8.md     mandown -> flagger.8
   man/flagger.toml.5.md
   man/flagger.rules.5.md
   systemd/flagger.service
@@ -674,20 +674,18 @@ flagger/
   tests/               integration tests over the pure core
 ```
 
-Man pages are authored in markdown, as tallow's were, but the rendered roff is
-committed beside the source rather than generated at build time. That keeps the
-pages editable without making every builder and packager install a markdown
-converter -- which matters more here than usual, since the obvious converter is
-pandoc and pandoc is 200MB of Haskell. `make man` regenerates, `make man-check`
-fails if the committed roff has drifted from the markdown, and neither is on
-the path to a build.
+Man pages are authored in markdown, as tallow's were, and rendered with
+`mandown`: 1.3MB, pure Rust, so it needs no toolchain this project does not
+already have. The rendered roff is also committed beside the source, so
+building outside the distribution needs no converter. The distribution package
+runs `make man` with mandown as a build dependency, so what it ships is always
+rendered from the markdown. `make man` regenerates, and `make man-check` fails
+if the committed roff has drifted from the markdown.
 
-Converter choice is left open. The one that ought to fit is `mandown`: 1.3MB,
-pure Rust, so it needs no toolchain this project does not already have. It is
-unusable as of 1.1.0 because it emits literal backslashes into roff, which eats
-them -- 10 of the 12 regexes in flagger.rules(5) lose characters. The fix is
-one replacement in the right order; see
-contrib/mandown-escape-backslashes.patch.
+mandown 1.1.1 took the backslash escaping this project once carried as a
+contrib patch (a documented `\d+` rendered as `+`). The distribution's mandown
+adds fixes for code-span quoting, definition lists and nested fonts; a stock
+crates.io build renders those differently.
 
 `Cargo.toml` mirrors ca-trust's release profile -- `panic = "abort"`, `strip`,
 `lto = "fat"`, `codegen-units = 1`.
