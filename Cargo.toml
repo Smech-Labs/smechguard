@@ -24,8 +24,8 @@ toml = { version = "0.8", default-features = false, features = ["parse", "displa
 # Deserialize target for the above. Same pins urlinux already carries, so
 # nothing here adds a recipe to that tree.
 serde = { version = "1", features = ["derive"] }
-# sigaction for SIGTERM/SIGINT/SIGUSR1. std has no signal API, and signalfd or
-# rustix would both be more machinery for three handlers that set a flag.
+# sigaction for SIGTERM/SIGINT/SIGUSR1. std has no signal API, and rustix offers
+# sigaction only behind its experimental `runtime` feature.
 libc = "0.2"
 # Atomic state-cache writes: renameat plus fsync of the file and its parent.
 # The same rustix-direct pattern ca-trust and boot-manager use, rather than
