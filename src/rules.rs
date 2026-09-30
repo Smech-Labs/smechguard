@@ -670,13 +670,42 @@ regex = 'unbalanced ( %ip%'
 
     #[test]
     fn scores_must_be_positive() {
-        for s in ["0.0", "-1.0"] {
+        for s in ["0.0", "-1.0", "nan", "inf", "-inf"] {
             let text = format!(
                 "[source]\nidentifier = \"sshd\"\n\n[[rule]]\nscore = {s}\nregex = 'x %ip%'\n"
             );
             let e = parse(&text).unwrap_err().to_string();
             assert!(e.contains("greater than zero"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_regex_past_the_size_limit_is_rejected() {
+        let text = "[source]\nidentifier = \"sshd\"\n\n[[rule]]\nscore = 0.5\nregex = '%ip%(a{1000}){1000}'\n";
+        assert!(matches!(parse(text), Err(Error::Regex { rule: 1, .. })));
+    }
+
+    #[test]
+    fn a_non_utf8_rule_file_is_a_read_error() {
+        let d = std::env::temp_dir().join(format!("flagger-rules-nonutf8-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("bad.toml"), b"[source]\nidentifier = \"\xff\"\n").unwrap();
+        let e = RuleSet::load(std::slice::from_ref(&d), true).unwrap_err();
+        assert!(matches!(e, Error::Read { .. }), "{e}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// An attacker controls logged fields such as a username, so line length is theirs to pick.
+    #[test]
+    fn a_megabyte_line_is_matched_in_bounded_time() {
+        let rs = RuleSet::load(&[PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules.d")], true)
+            .expect("shipped rules");
+        let line = format!("Invalid user {} from 192.0.2.1 port 22", "a".repeat(1 << 20));
+        let started = std::time::Instant::now();
+        let hits = rs.test(&line);
+        assert!(hits.iter().any(|h| h.ip.is_some()), "the address is still found");
+        assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
     }
 
     #[test]
