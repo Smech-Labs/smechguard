@@ -112,6 +112,10 @@ pub(crate) use {logerr, loginfo, lognotice, logwarn};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Both watchdog tests write WATCHDOG_USEC and WATCHDOG_PID.
+    static WATCHDOG_ENV: Mutex<()> = Mutex::new(());
 
     /// Every entry point must be a no-op outside systemd rather than a panic or
     /// a stray socket error.
@@ -134,6 +138,7 @@ mod tests {
 
     #[test]
     fn watchdog_interval_is_half_the_advertised_period() {
+        let _env = WATCHDOG_ENV.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             std::env::set_var("WATCHDOG_USEC", "30000000");
             std::env::remove_var("WATCHDOG_PID");
@@ -151,6 +156,7 @@ mod tests {
     /// process; inheriting them into a child must not start a phantom watchdog.
     #[test]
     fn watchdog_ignores_a_pid_that_is_not_ours() {
+        let _env = WATCHDOG_ENV.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             std::env::set_var("WATCHDOG_USEC", "30000000");
             std::env::set_var("WATCHDOG_PID", "1");
