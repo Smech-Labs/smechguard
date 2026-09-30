@@ -376,6 +376,9 @@ pub fn parse_file(name: &str, path: &Path, text: &str) -> Result<Group, Error> {
                 source,
             })?),
         };
+        if ban == Some(Duration::ZERO) {
+            return Err(bad("ban must be longer than zero".to_string()));
+        }
 
         let expanded = expand(&r.regex);
         let regex = Regex::new(&expanded).map_err(|source| Error::Regex {
@@ -661,6 +664,13 @@ regex = 'unbalanced ( %ip%'
             let e = parse(&text).unwrap_err().to_string();
             assert!(e.contains("greater than zero"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_zero_ban_is_rejected() {
+        let text = "[source]\nidentifier = \"sshd\"\n\n[[rule]]\nscore = 0.5\nban = \"0s\"\nregex = 'x %ip%'\n";
+        let e = parse(text).unwrap_err().to_string();
+        assert!(e.contains("rule #1: ban must be longer than zero"), "{e}");
     }
 
     #[test]

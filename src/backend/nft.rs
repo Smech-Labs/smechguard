@@ -127,7 +127,8 @@ impl<R: Runner> Backend for Nft<R> {
         };
 
         let addr = ip.to_string();
-        let timeout = format!("{}s", duration::secs(ttl));
+        // "timeout 0s" would be read as no per-element timeout: a ban that never ends.
+        let timeout = format!("{}s", duration::secs(ttl).max(1));
         self.runner.run(
             &self.bin,
             &[
@@ -248,6 +249,13 @@ mod tests {
             n.runner.args_of(0),
             "add element inet flagger v6 { 2001:db8::1 timeout 3600s }"
         );
+    }
+
+    #[test]
+    fn a_sub_second_ttl_never_renders_as_zero() {
+        let mut n = nft(true);
+        n.block(ip("192.0.2.1"), Duration::from_millis(500)).expect("block");
+        assert!(n.runner.args_of(0).contains("timeout 1s }"), "{}", n.runner.args_of(0));
     }
 
     /// An escalated ban must reach the firewall with the escalated TTL, or the
