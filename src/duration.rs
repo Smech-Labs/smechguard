@@ -21,9 +21,13 @@ pub enum Spec {
     Text(String),
 }
 
+/// Ten years. Anything longer is a typo, and `Instant + d` panics well before u64::MAX.
+pub const MAX_SECS: u64 = 10 * 365 * 86400;
+
 impl Spec {
     pub fn resolve(&self) -> Result<Duration, ParseError> {
         match self {
+            Spec::Secs(n) if *n > MAX_SECS => Err(ParseError::Overflow(n.to_string())),
             Spec::Secs(n) => Ok(Duration::from_secs(*n)),
             Spec::Text(s) => parse(s),
         }
@@ -107,12 +111,16 @@ pub fn parse(input: &str) -> Result<Duration, ParseError> {
         saw_unit = true;
     }
 
-    match (value, saw_unit) {
+    let secs = match (value, saw_unit) {
         // A bare number: seconds, for tallow's `expires=3600`.
-        (Some(v), false) => Ok(Duration::from_secs(v)),
-        (Some(_), true) => Err(ParseError::TrailingValue(input.to_string())),
-        (None, _) => Ok(Duration::from_secs(total)),
+        (Some(v), false) => v,
+        (Some(_), true) => return Err(ParseError::TrailingValue(input.to_string())),
+        (None, _) => total,
+    };
+    if secs > MAX_SECS {
+        return Err(ParseError::Overflow(input.to_string()));
     }
+    Ok(Duration::from_secs(secs))
 }
 
 /// Render for a firewall command line. nft and ipset both take plain seconds,
@@ -198,6 +206,19 @@ mod tests {
         );
         assert!(matches!(parse("99999999999999999999"), Err(ParseError::Overflow(_))));
         assert!(matches!(parse("99999999999999999d"), Err(ParseError::Overflow(_))));
+    }
+
+    #[test]
+    fn durations_are_capped_at_ten_years() {
+        assert_eq!(ok("3650d"), MAX_SECS);
+        assert!(matches!(parse("3651d"), Err(ParseError::Overflow(_))));
+        assert!(matches!(parse("9223372036854775807s"), Err(ParseError::Overflow(_))));
+        assert!(matches!(parse("9223372036854775807"), Err(ParseError::Overflow(_))));
+        assert!(Spec::Secs(MAX_SECS).resolve().is_ok());
+        assert!(matches!(
+            Spec::Secs(9223372036854775807).resolve(),
+            Err(ParseError::Overflow(_))
+        ));
     }
 
     #[test]

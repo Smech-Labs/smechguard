@@ -560,6 +560,18 @@ mod tests {
     }
 
     #[test]
+    fn a_duration_past_ten_years_is_rejected() {
+        for text in [
+            "expires = 9223372036854775807",
+            "expires = \"9223372036854775807s\"",
+            "[escalate]\nforget = \"3651d\"",
+        ] {
+            let e = parse(text).unwrap_err().to_string();
+            assert!(e.contains("too large"), "{text}: {e}");
+        }
+    }
+
+    #[test]
     fn empty_file_is_all_defaults() {
         let c = ok("");
         let d = Config::default();

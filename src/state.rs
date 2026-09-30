@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::allow::Cidr;
 use crate::atomic;
+use crate::duration;
 use crate::tracker::{BanState, HostState, Snapshot, SubnetState};
 
 /// Bumped when the meaning of a field changes. A file from the future is
@@ -188,7 +189,7 @@ fn age(file: File, now_wall: u64) -> Snapshot {
     // A clock that stepped backwards yields no elapsed time rather than a
     // negative one; the cost is a ban that runs slightly long.
     let elapsed = now_wall.saturating_sub(file.saved);
-    let left = |v: u64| v.saturating_sub(elapsed);
+    let left = |v: u64| v.saturating_sub(elapsed).min(duration::MAX_SECS);
 
     let hosts = file
         .host
@@ -201,7 +202,7 @@ fn age(file: File, now_wall: u64) -> Snapshot {
                     // A ban that lapsed while we were down is gone, and so is
                     // the claim of being blocked that goes with it.
                     (ends_in > 0).then_some(BanState {
-                        applied,
+                        applied: applied.min(duration::MAX_SECS),
                         short_in: left(short_in),
                         ends_in,
                     })
@@ -389,6 +390,36 @@ mod tests {
 
     /// An NTP correction across a restart must not extend or void anything
     /// wildly; a backwards step yields zero elapsed, not a negative one.
+    #[test]
+    fn huge_clocks_in_the_file_are_clamped_and_restore_without_panic() {
+        let file = File {
+            version: VERSION,
+            saved: 1_000_000,
+            host: vec![Host {
+                ip: "203.0.113.5".into(),
+                score: 0.5,
+                offenses: 1,
+                score_in: u64::MAX,
+                ban_applied: Some(u64::MAX),
+                ban_short_in: Some(u64::MAX),
+                ban_ends_in: Some(u64::MAX),
+                forget_in: Some(u64::MAX),
+            }],
+            subnet: vec![],
+        };
+        let out = age(file, 1_000_000);
+        let h = &out.hosts[0];
+        assert_eq!(h.score_in, duration::MAX_SECS);
+        assert_eq!(h.forget_in, Some(duration::MAX_SECS));
+        let b = h.ban.as_ref().expect("ban kept");
+        let max = duration::MAX_SECS;
+        assert_eq!((b.applied, b.short_in, b.ends_in), (max, max, max));
+
+        let mut t = crate::tracker::Tracker::from_config(&crate::config::Config::default());
+        t.restore(out, std::time::Instant::now());
+        assert_eq!(t.len(), 1);
+    }
+
     #[test]
     fn a_backwards_clock_step_is_clamped() {
         let file = File {
