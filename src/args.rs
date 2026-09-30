@@ -50,9 +50,6 @@ pub enum Mode {
     Version,
 }
 
-// config/rules_dirs/dry_run are parsed but not consumed until config.rs and
-// rules.rs land; drop this attribute then.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub struct Args {
     pub mode: Mode,

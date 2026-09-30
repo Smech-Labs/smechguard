@@ -496,9 +496,7 @@ impl Tracker {
         self.records.len()
     }
 
-    /// Paired with `len` because clippy::len_without_is_empty asks for it; the
-    /// daemon only ever reports the count.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
