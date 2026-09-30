@@ -441,6 +441,15 @@ mod tests {
     }
 
     #[test]
+    fn a_v4_mapped_address_and_its_v4_form_are_one_record() {
+        let mut d = daemon(true);
+        let now = Instant::now();
+        d.process("Invalid user admin from ::ffff:203.0.113.9 port 1", 1000, sshd, now);
+        d.process("Invalid user admin from 203.0.113.9 port 1", 1001, sshd, now);
+        assert_eq!(d.tracker.len(), 1);
+    }
+
+    #[test]
     fn allowlisted_sources_are_never_banned() {
         let mut d = daemon(true);
         let mut now = Instant::now();

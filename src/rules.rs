@@ -132,7 +132,8 @@ impl Rule {
     pub fn extract(&self, msg: &str) -> Option<IpAddr> {
         let caps = self.regex.captures(msg)?;
         let m = caps.name("ip").or_else(|| caps.get(1))?;
-        m.as_str().parse().ok()
+        // A v4-mapped capture is the v4 host: nft's v4 set is the one its packets hit.
+        m.as_str().parse().ok().map(|ip: IpAddr| ip.to_canonical())
     }
 }
 
@@ -532,6 +533,18 @@ regex = 'Invalid user .* from %ip% port \d+'
             g.rules[0].extract(line),
             Some("2001:db8::1".parse::<IpAddr>().unwrap())
         );
+    }
+
+    #[test]
+    fn a_v4_mapped_capture_is_folded_to_v4() {
+        let g = ok(SSHD);
+        let line = "Invalid user admin from ::ffff:203.0.113.9 port 55232";
+        assert_eq!(
+            g.rules[0].extract(line),
+            Some("203.0.113.9".parse::<IpAddr>().unwrap())
+        );
+        let compat = "Invalid user admin from ::1 port 55232";
+        assert_eq!(g.rules[0].extract(compat), Some("::1".parse::<IpAddr>().unwrap()));
     }
 
     /// The parse is what decides, so a match on junk yields no address rather
