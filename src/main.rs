@@ -49,11 +49,14 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         Mode::Check => {
             let cfg = config::Config::load(&args.config, args.config_explicit)?;
+            if let Some(w) = cfg.warning() {
+                eprintln!("flagger: warning: {w}");
+            }
             let rs = rules::RuleSet::load(&args.rules_dirs, args.rules_dirs_explicit)?;
             print!("{}", cfg.summary());
             print!("{}", rs.summary());
             if rs.is_empty() {
-                eprintln!("<4>flagger: no rules loaded; the daemon would ban nothing");
+                eprintln!("flagger: warning: no rules loaded; the daemon would ban nothing");
                 return Ok(ExitCode::FAILURE);
             }
             Ok(ExitCode::SUCCESS)
@@ -64,6 +67,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         Mode::Run => {
             let cfg = config::Config::load(&args.config, args.config_explicit)?;
+            if let Some(w) = cfg.warning() {
+                notify::logwarn!("flagger: {w}");
+            }
             let rules = rules::RuleSet::load(&args.rules_dirs, args.rules_dirs_explicit)?;
             if rules.is_empty() {
                 // An empty filter set would match the entire journal, and a

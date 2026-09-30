@@ -450,13 +450,16 @@ impl Config {
                 self.subnet.max
             )));
         }
-        if self.allow.is_empty() {
-            // Not fatal: an empty list is a legitimate, if brave, choice. tallow
-            // silently substituted its defaults instead, which meant you could
-            // not turn the allowlist off at all.
-            eprintln!("<4>flagger: allow list is empty; no address is exempt from banning");
-        }
         Ok(())
+    }
+
+    /// Not fatal: an empty list is a legitimate, if brave, choice. tallow
+    /// silently substituted its defaults instead, which meant you could not
+    /// turn the allowlist off at all.
+    pub fn warning(&self) -> Option<&'static str> {
+        self.allow
+            .is_empty()
+            .then_some("allow list is empty; no address is exempt from banning")
     }
 
     /// The human-readable dump behind `--check`.
@@ -569,6 +572,13 @@ mod tests {
             let e = parse(text).unwrap_err().to_string();
             assert!(e.contains("too large"), "{text}: {e}");
         }
+    }
+
+    #[test]
+    fn only_an_empty_allow_list_warns() {
+        assert_eq!(ok("").warning(), None);
+        let w = ok("allow = []").warning().expect("empty allow list warns");
+        assert!(!w.starts_with('<'), "the caller picks the prefix: {w}");
     }
 
     #[test]
