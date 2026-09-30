@@ -247,10 +247,7 @@ impl<B: Backend> Daemon<B> {
             match wait {
                 // A signal interrupts the wait; that is the point of not setting
                 // SA_RESTART, and is not an error.
-                Err(e) if signals::exiting() => {
-                    let _ = e;
-                    break;
-                }
+                Err(_) if signals::exiting() => break,
                 Err(e) => return Err(e.into()),
                 Ok(crate::journal::Wait::Invalidate) => {
                     // Not just rotation: sd_journal_wait reports Invalidate
