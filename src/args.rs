@@ -155,6 +155,24 @@ mod tests {
     }
 
     #[test]
+    fn a_flag_missing_its_value_is_an_error() {
+        for flag in ["--test", "--config", "--rules-dir"] {
+            assert!(Args::from([flag]).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn check_config_and_dry_run_are_recorded() {
+        let a = parse(&["--check", "--config", "/x.toml", "--dry-run"]);
+        assert_eq!(a.mode, Mode::Check);
+        assert_eq!(a.config, PathBuf::from("/x.toml"));
+        assert!(a.config_explicit);
+        assert!(a.dry_run);
+        assert!(!a.rules_dirs_explicit);
+        assert!(!parse(&[]).config_explicit);
+    }
+
+    #[test]
     fn short_flags() {
         assert_eq!(parse(&["-V"]).mode, Mode::Version);
         assert_eq!(parse(&["-h"]).mode, Mode::Help);

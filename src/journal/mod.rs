@@ -233,6 +233,25 @@ mod tests {
         assert!(!j.advance().expect("advance"));
     }
 
+    #[test]
+    fn a_negative_return_is_an_errno() {
+        assert_eq!(check(3, "x").unwrap(), 3);
+        let e = check(-libc::EINVAL, "sd_journal_next").unwrap_err();
+        assert_eq!(e.errno, libc::EINVAL);
+        let shown = e.to_string();
+        assert!(shown.starts_with("sd_journal_next: Invalid argument"), "{shown}");
+    }
+
+    #[test]
+    fn a_malformed_match_is_an_error() {
+        let Ok(mut j) = Journal::open() else {
+            eprintln!("skipping: journal unavailable");
+            return;
+        };
+        let e = j.add_matches(&[vec!["NO_EQUALS_SIGN".to_string()]]).unwrap_err();
+        assert!(e.to_string().starts_with("sd_journal_add_match: "), "{e}");
+    }
+
     /// Count entries the given groups select, up to `cap`.
     #[cfg(test)]
     fn count_matching(groups: &[Vec<String>], cap: u32) -> Option<u32> {

@@ -65,4 +65,12 @@ mod tests {
         assert!(take_dump_request(), "the handler should have set the flag");
         assert!(!take_dump_request(), "and taking it should clear it");
     }
+
+    #[test]
+    fn term_sets_the_exiting_flag() {
+        install_handlers();
+        // SAFETY: signalling our own process with a handler already installed.
+        unsafe { libc::raise(libc::SIGTERM) };
+        assert!(exiting());
+    }
 }

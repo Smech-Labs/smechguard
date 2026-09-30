@@ -72,3 +72,63 @@ fn uniq() -> String {
         .unwrap_or(0);
     format!("{}-{}-{}", std::process::id(), nanos, n)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("flagger-atomic-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn writes_then_replaces_and_leaves_no_temp() {
+        let d = scratch("replace");
+        let p = d.join("state.toml");
+        write(&p, b"one").unwrap();
+        write(&p, b"two").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"two");
+        assert_eq!(entries(&d), vec!["state.toml"]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_missing_parent_is_an_error() {
+        let d = scratch("noparent");
+        let e = write(&d.join("absent/state.toml"), b"x").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(entries(&d).is_empty());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_failed_rename_cleans_up_its_temp_and_keeps_the_target() {
+        let d = scratch("rename");
+        let target = d.join("state.toml");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), b"old").unwrap();
+        assert!(write(&target, b"new").is_err());
+        assert_eq!(entries(&d), vec!["state.toml"], "no temp left behind");
+        assert_eq!(std::fs::read(target.join("keep")).unwrap(), b"old");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_path_without_a_file_name_is_refused() {
+        let e = write(Path::new("/"), b"x").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+}
