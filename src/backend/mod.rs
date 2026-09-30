@@ -77,11 +77,12 @@ impl Runner for Exec {
             .spawn()
             .map_err(|source| Error::Spawn { bin: bin.to_path_buf(), source })?;
 
+        // EPIPE means the child exited early; its stderr says why, and it must be reaped.
+        let mut write_err = None;
         if let Some(text) = stdin {
             use std::io::Write;
             let mut pipe = child.stdin.take().expect("stdin was piped");
-            pipe.write_all(text.as_bytes())
-                .map_err(|source| Error::Spawn { bin: bin.to_path_buf(), source })?;
+            write_err = pipe.write_all(text.as_bytes()).err();
             // Dropping the handle closes the pipe; nft waits for EOF.
         }
 
@@ -90,7 +91,10 @@ impl Runner for Exec {
             .map_err(|source| Error::Spawn { bin: bin.to_path_buf(), source })?;
 
         if out.status.success() {
-            return Ok(());
+            return match write_err {
+                None => Ok(()),
+                Some(source) => Err(Error::Spawn { bin: bin.to_path_buf(), source }),
+            };
         }
         Err(Error::Status {
             bin: bin.to_path_buf(),
@@ -144,6 +148,82 @@ pub fn block_with_retry<B: Backend>(b: &mut B, ip: IpAddr, ttl: Duration) -> Res
         }
     }
     Err(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(bin: &str, args: &[&str], stdin: Option<&str>) -> Result<()> {
+        Exec.run(Path::new(bin), args, stdin)
+    }
+
+    #[test]
+    fn a_zero_exit_is_ok() {
+        run("/bin/sh", &["-c", "exit 0"], None).expect("sh -c 'exit 0'");
+    }
+
+    #[test]
+    fn stdin_reaches_the_child() {
+        run("/bin/sh", &["-c", "test \"$(cat)\" = hello"], Some("hello")).expect("stdin piped");
+    }
+
+    #[test]
+    fn a_nonzero_exit_carries_code_and_stderr() {
+        let e = run("/bin/sh", &["-c", "cat >/dev/null; echo boom >&2; exit 3"], Some("x"))
+            .unwrap_err();
+        match &e {
+            Error::Status { code, stderr, args, .. } => {
+                assert_eq!(*code, Some(3));
+                assert_eq!(stderr.trim(), "boom");
+                assert!(args.starts_with("-c "), "{args}");
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+        let shown = e.to_string();
+        assert!(shown.starts_with("/bin/sh -c "), "{shown}");
+        assert!(shown.ends_with(": exit 3: boom"), "{shown}");
+    }
+
+    #[test]
+    fn a_silent_failure_shows_no_trailing_stderr() {
+        let e = run("/bin/sh", &["-c", "exit 1"], None).unwrap_err();
+        assert!(e.to_string().ends_with(": exit 1"), "{e}");
+    }
+
+    #[test]
+    fn death_by_signal_is_shown_as_signal() {
+        let e = run("/bin/sh", &["-c", "kill -9 $$"], None).unwrap_err();
+        assert!(matches!(e, Error::Status { code: None, .. }), "{e:?}");
+        assert!(e.to_string().contains("exit signal"), "{e}");
+    }
+
+    #[test]
+    fn a_missing_binary_is_a_spawn_error() {
+        let e = run("/nonexistent/flagger-no-such-bin", &[], None).unwrap_err();
+        assert!(matches!(e, Error::Spawn { .. }), "{e:?}");
+        assert!(e.to_string().starts_with("/nonexistent/flagger-no-such-bin: "), "{e}");
+    }
+
+    #[test]
+    fn a_child_that_ignores_its_stdin_reports_its_own_failure() {
+        let big = "x".repeat(4 << 20);
+        let e = run("/bin/sh", &["-c", "echo boom >&2; exit 3"], Some(&big)).unwrap_err();
+        match e {
+            Error::Status { code, stderr, .. } => {
+                assert_eq!(code, Some(3));
+                assert_eq!(stderr.trim(), "boom");
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unread_stdin_on_success_is_still_an_error() {
+        let big = "x".repeat(4 << 20);
+        let e = run("/bin/sh", &["-c", "exit 0"], Some(&big)).unwrap_err();
+        assert!(matches!(e, Error::Spawn { .. }), "{e:?}");
+    }
 }
 
 #[cfg(test)]
