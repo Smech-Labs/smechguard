@@ -85,7 +85,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             let nft = backend::nft::Nft::new(backend::Exec, &cfg, ipv6);
 
-            daemon::Daemon::new(cfg, rules, nft, args.dry_run).run()?;
+            if let Err(e) = daemon::Daemon::new(cfg, rules, nft, args.dry_run).run() {
+                notify::logerr!("flagger: {e}");
+                return Ok(ExitCode::FAILURE);
+            }
             Ok(ExitCode::SUCCESS)
         }
     }

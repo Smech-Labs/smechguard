@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::backend::{self, Backend};
 use crate::config::Config;
 use crate::duration;
-use crate::notify::{self, logerr, loginfo, lognotice, logwarn};
+use crate::notify::{self, loginfo, lognotice, logwarn};
 use crate::rules::RuleSet;
 use crate::signals;
 use crate::state;
@@ -100,17 +100,19 @@ impl<B: Backend> Daemon<B> {
         actions
     }
 
-    fn apply(&mut self, action: &Action) {
+    /// A backend that cannot block makes the daemon a liar about what it is
+    /// doing, so an error here is fatal -- the same call `block.c` makes after
+    /// three failed rounds.
+    fn apply(&mut self, action: &Action) -> Result<(), String> {
+        let fatal = |e: backend::Error| format!("backend permanently failed: {e}");
         match *action {
             Action::Ignore => {}
             Action::Throttle { ip, ttl } => {
                 if self.dry_run {
                     loginfo!("would throttle {ip} for {}", duration::format(ttl));
-                    return;
+                    return Ok(());
                 }
-                if let Err(e) = backend::block_with_retry(&mut self.backend, ip, ttl) {
-                    logerr_exit(&format!("backend permanently failed: {e}"));
-                }
+                backend::block_with_retry(&mut self.backend, ip, ttl).map_err(fatal)?;
             }
             Action::Ban { ip, ttl, offense, prefix, neighbours } => {
                 self.bans += 1;
@@ -125,14 +127,13 @@ impl<B: Backend> Daemon<B> {
                 };
                 if self.dry_run {
                     lognotice!("would ban {ip} for {ttl_s}{why}");
-                    return;
+                    return Ok(());
                 }
-                if let Err(e) = backend::block_with_retry(&mut self.backend, ip, ttl) {
-                    logerr_exit(&format!("backend permanently failed: {e}"));
-                }
+                backend::block_with_retry(&mut self.backend, ip, ttl).map_err(fatal)?;
                 lognotice!("banned {ip} for {ttl_s}{why}");
             }
         }
+        Ok(())
     }
 
     /// Reload the state cache and put its live bans back into the firewall.
@@ -231,6 +232,27 @@ impl<B: Backend> Daemon<B> {
             if self.dry_run { "none (dry run)" } else { self.backend.name() }
         );
 
+        let watched = self.watch(&mut journal, watchdog);
+
+        notify::stopping();
+        loginfo!("exiting after {} ban(s), tracking {}", self.bans, self.tracker.len());
+        // On every exit path: losing the offense history resets the ladder.
+        self.save(true);
+        watched?;
+
+        if !self.dry_run {
+            if let Err(e) = self.backend.teardown() {
+                logwarn!("teardown failed, the ruleset may need cleaning by hand: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    fn watch(
+        &mut self,
+        journal: &mut crate::journal::Journal,
+        watchdog: Option<Duration>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut last_ping = Instant::now();
         let mut last_save = Instant::now();
 
@@ -269,11 +291,11 @@ impl<B: Backend> Daemon<B> {
                 // Borrow the journal for the field lookups, then apply outside
                 // the borrow so `self` is free to mutate.
                 let actions = {
-                    let j = &journal;
+                    let j = &*journal;
                     self.process(&msg, ts, |f| j.field(f), now)
                 };
                 for a in &actions {
-                    self.apply(a);
+                    self.apply(a)?;
                 }
             }
 
@@ -304,25 +326,8 @@ impl<B: Backend> Daemon<B> {
                 last_save = Instant::now();
             }
         }
-
-        notify::stopping();
-        loginfo!("exiting after {} ban(s), tracking {}", self.bans, self.tracker.len());
-        self.save(true);
-
-        if !self.dry_run {
-            if let Err(e) = self.backend.teardown() {
-                logwarn!("teardown failed, the ruleset may need cleaning by hand: {e}");
-            }
-        }
         Ok(())
     }
-}
-
-/// A backend that cannot block makes the daemon a liar about what it is doing,
-/// so this is fatal -- the same call `block.c` makes after three failed rounds.
-fn logerr_exit(msg: &str) -> ! {
-    logerr!("{msg}");
-    std::process::exit(1);
 }
 
 #[cfg(test)]
@@ -478,7 +483,7 @@ mod tests {
         for _ in 0..2 {
             let acts = d.process(line, ts, sshd, now);
             for a in &acts {
-                d.apply(a);
+                d.apply(a).unwrap();
             }
             ts += 1;
         }
@@ -495,12 +500,30 @@ mod tests {
         for _ in 0..2 {
             let acts = d.process(line, ts, sshd, now);
             for a in &acts {
-                d.apply(a);
+                d.apply(a).unwrap();
             }
             ts += 1;
         }
         let args = d.backend.runner.calls.last().unwrap().args.join(" ");
         assert!(args.contains("timeout 7200s"), "second offense is 2h: {args}");
+    }
+
+    #[test]
+    fn a_permanently_failing_backend_is_an_error_not_an_exit() {
+        let cfg = Config::default();
+        let runner = Recorder { fail_next: vec!["add".to_string(); 10], ..Default::default() };
+        let backend = Nft::new(runner, &cfg, true);
+        let mut d = Daemon::new(cfg, rules(), backend, false);
+        let ban = Action::Ban {
+            ip: "192.0.2.99".parse().unwrap(),
+            ttl: Duration::from_secs(3600),
+            offense: 1,
+            prefix: None,
+            neighbours: 0,
+        };
+        let e = d.apply(&ban).unwrap_err();
+        assert!(e.starts_with("backend permanently failed: "), "{e}");
+        assert!(e.contains("injected failure"), "{e}");
     }
 
     /// One root password failure is enough in a neighbourhood that has already
@@ -569,7 +592,7 @@ mod tests {
         for ts in 0..2u64 {
             let acts = d.process(line, 1000 + ts, sshd, now);
             for a in &acts {
-                d.apply(a);
+                d.apply(a).unwrap();
             }
         }
         assert!(d.bans > 0, "the fixture must actually ban something");
@@ -690,7 +713,7 @@ mod tests {
         for i in 0..10 {
             let acts = d.process(line, 1000 + i, sshd, now);
             for a in &acts {
-                d.apply(a);
+                d.apply(a).unwrap();
             }
             now += Duration::from_secs(1);
         }
