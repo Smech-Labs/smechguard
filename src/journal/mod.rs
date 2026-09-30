@@ -190,6 +190,35 @@ impl Journal {
     }
 }
 
+/// What the daemon loop reads: the journal in production, a script in tests.
+pub trait Source {
+    type Error: StdError + 'static;
+    fn wait(&mut self, timeout: Duration) -> std::result::Result<Wait, Self::Error>;
+    fn advance(&mut self) -> std::result::Result<bool, Self::Error>;
+    fn field(&self, name: &str) -> Option<String>;
+    fn seek_tail(&mut self) -> std::result::Result<(), Self::Error>;
+    fn source_timestamp(&self) -> u64;
+}
+
+impl Source for Journal {
+    type Error = Error;
+    fn wait(&mut self, timeout: Duration) -> Result<Wait> {
+        Journal::wait(self, timeout)
+    }
+    fn advance(&mut self) -> Result<bool> {
+        Journal::advance(self)
+    }
+    fn field(&self, name: &str) -> Option<String> {
+        Journal::field(self, name)
+    }
+    fn seek_tail(&mut self) -> Result<()> {
+        Journal::seek_tail(self)
+    }
+    fn source_timestamp(&self) -> u64 {
+        Journal::source_timestamp(self)
+    }
+}
+
 impl Drop for Journal {
     fn drop(&mut self) {
         if !self.ptr.is_null() {

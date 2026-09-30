@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::backend::{self, Backend};
 use crate::config::Config;
 use crate::duration;
+use crate::journal::Source;
 use crate::notify::{self, loginfo, lognotice, logwarn};
 use crate::rules::RuleSet;
 use crate::signals;
@@ -232,7 +233,12 @@ impl<B: Backend> Daemon<B> {
             if self.dry_run { "none (dry run)" } else { self.backend.name() }
         );
 
-        let watched = self.watch(&mut journal, watchdog);
+        let watched = self.watch(
+            &mut journal,
+            watchdog,
+            &signals::exiting,
+            &signals::take_dump_request,
+        );
 
         notify::stopping();
         loginfo!("exiting after {} ban(s), tracking {}", self.bans, self.tracker.len());
@@ -248,10 +254,13 @@ impl<B: Backend> Daemon<B> {
         Ok(())
     }
 
-    fn watch(
+    /// The loop proper; the signal flags are closures so tests need not share the statics.
+    fn watch<S: Source>(
         &mut self,
-        journal: &mut crate::journal::Journal,
+        journal: &mut S,
         watchdog: Option<Duration>,
+        exiting: &dyn Fn() -> bool,
+        take_dump_request: &dyn Fn() -> bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut last_ping = Instant::now();
         let mut last_save = Instant::now();
@@ -259,17 +268,17 @@ impl<B: Backend> Daemon<B> {
         loop {
             let wait = journal.wait(POLL);
 
-            if signals::exiting() {
+            if exiting() {
                 break;
             }
-            if signals::take_dump_request() {
+            if take_dump_request() {
                 loginfo!("{}", self.tracker.dump(Instant::now()));
             }
 
             match wait {
                 // A signal interrupts the wait; that is the point of not setting
                 // SA_RESTART, and is not an error.
-                Err(_) if signals::exiting() => break,
+                Err(_) if exiting() => break,
                 Err(e) => return Err(e.into()),
                 Ok(crate::journal::Wait::Invalidate) => {
                     // Not just rotation: sd_journal_wait reports Invalidate
@@ -722,6 +731,164 @@ mod tests {
             d.backend.runner.calls.is_empty(),
             "but nothing may reach nft in a dry run"
         );
+    }
+
+    // --- the loop, over a scripted journal ---------------------------------
+
+    use crate::journal::Wait;
+    use std::collections::VecDeque;
+    use std::io;
+
+    type Entry = Vec<(&'static str, String)>;
+
+    /// One step per wait(): its result and the entries behind it; wait() fails once it runs out.
+    #[derive(Default)]
+    struct Script {
+        steps: VecDeque<(Wait, Vec<Entry>)>,
+        batch: VecDeque<Entry>,
+        current: Option<Entry>,
+        reseeks: u32,
+    }
+
+    impl Script {
+        fn step(mut self, wait: Wait, entries: Vec<Entry>) -> Script {
+            self.steps.push_back((wait, entries));
+            self
+        }
+    }
+
+    impl Source for Script {
+        type Error = io::Error;
+        fn wait(&mut self, _: Duration) -> io::Result<Wait> {
+            let (wait, entries) =
+                self.steps.pop_front().ok_or_else(|| io::Error::other("end of script"))?;
+            self.batch = entries.into();
+            Ok(wait)
+        }
+        fn advance(&mut self) -> io::Result<bool> {
+            self.current = self.batch.pop_front();
+            Ok(self.current.is_some())
+        }
+        fn field(&self, name: &str) -> Option<String> {
+            let e = self.current.as_ref()?;
+            e.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())
+        }
+        fn seek_tail(&mut self) -> io::Result<()> {
+            self.reseeks += 1;
+            self.batch.clear();
+            Ok(())
+        }
+        fn source_timestamp(&self) -> u64 {
+            self.field("_SOURCE_REALTIME_TIMESTAMP").and_then(|s| s.parse().ok()).unwrap_or(0)
+        }
+    }
+
+    fn sshd_entry(ip: &str) -> Entry {
+        vec![
+            ("MESSAGE", format!("Failed password for root from {ip} port 22 ssh2")),
+            ("SYSLOG_IDENTIFIER", "sshd".to_string()),
+        ]
+    }
+
+    fn watch(d: &mut Daemon<Nft<Recorder>>, script: &mut Script) -> Result<(), String> {
+        d.watch(script, None, &|| false, &|| false).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn the_loop_scores_entries_and_returns_the_wait_error() {
+        let mut d = daemon(false);
+        let mut script = Script::default()
+            .step(Wait::Append, vec![sshd_entry("192.0.2.99"), sshd_entry("192.0.2.99")])
+            .step(Wait::Timeout, vec![]);
+        assert_eq!(watch(&mut d, &mut script).unwrap_err(), "end of script");
+        assert_eq!(d.bans, 1);
+        let sent = d.backend.runner.calls.last().unwrap().args.join(" ");
+        assert!(sent.contains("192.0.2.99"), "{sent}");
+    }
+
+    #[test]
+    fn an_entry_without_a_message_is_skipped() {
+        let mut d = daemon(true);
+        let mut script = Script::default()
+            .step(Wait::Append, vec![vec![("SYSLOG_IDENTIFIER", "sshd".to_string())]]);
+        watch(&mut d, &mut script).unwrap_err();
+        assert!(d.tracker.is_empty());
+    }
+
+    #[test]
+    fn invalidate_reseeks_and_drops_the_stale_batch() {
+        let mut d = daemon(true);
+        let mut script = Script::default().step(Wait::Invalidate, vec![sshd_entry("192.0.2.5")]);
+        watch(&mut d, &mut script).unwrap_err();
+        assert_eq!(script.reseeks, 1);
+        assert!(d.tracker.is_empty());
+    }
+
+    #[test]
+    fn a_failing_backend_stops_the_loop() {
+        let cfg = Config::default();
+        let runner = Recorder { fail_next: vec!["add".to_string(); 10], ..Default::default() };
+        let backend = Nft::new(runner, &cfg, true);
+        let mut d = Daemon::new(cfg, rules(), backend, false);
+        let mut script = Script::default()
+            .step(Wait::Append, vec![sshd_entry("192.0.2.99"), sshd_entry("192.0.2.99")])
+            .step(Wait::Append, vec![sshd_entry("192.0.2.98")]);
+        let e = watch(&mut d, &mut script).unwrap_err();
+        assert!(e.starts_with("backend permanently failed"), "{e}");
+        assert_eq!(script.steps.len(), 1, "no further wait after the failure");
+    }
+
+    #[test]
+    fn an_exit_request_ends_the_loop_cleanly() {
+        let mut d = daemon(true);
+        let mut script = Script::default().step(Wait::Append, vec![sshd_entry("192.0.2.7")]);
+        d.watch(&mut script, None, &|| true, &|| false).expect("a clean exit");
+        assert!(d.tracker.is_empty(), "nothing is read once exiting");
+    }
+
+    #[test]
+    fn the_periodic_save_writes_the_state_file() {
+        let path = scratch("periodic");
+        let mut cfg = Config::default();
+        cfg.state.path = path.clone();
+        cfg.state.interval = Duration::from_nanos(1);
+        let backend = Nft::new(Recorder::default(), &cfg, true);
+        let mut d = Daemon::new(cfg, rules(), backend, true);
+        let mut script = Script::default().step(Wait::Append, vec![sshd_entry("192.0.2.8")]);
+        watch(&mut d, &mut script).unwrap_err();
+        let text = std::fs::read_to_string(&path).expect("saved by the loop");
+        assert!(text.contains("192.0.2.8"), "{text}");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_cap_warning_is_edge_triggered() {
+        let mut cfg = Config::default();
+        cfg.state.max_records = 1;
+        let backend = Nft::new(Recorder::default(), &cfg, true);
+        let mut d = Daemon::new(cfg, rules(), backend, true);
+        let mut script = Script::default()
+            .step(Wait::Append, vec![sshd_entry("192.0.2.1"), sshd_entry("198.51.100.1")]);
+        watch(&mut d, &mut script).unwrap_err();
+        assert!(d.at_cap);
+        assert_eq!(d.tracker.len(), 1);
+
+        let mut quiet = Script::default().step(Wait::Timeout, vec![]);
+        watch(&mut d, &mut quiet).unwrap_err();
+        assert!(!d.at_cap, "a poll with nothing evicted clears it");
+    }
+
+    #[test]
+    fn a_dump_request_is_taken_each_poll() {
+        let mut d = daemon(true);
+        let mut script = Script::default().step(Wait::Timeout, vec![]).step(Wait::Timeout, vec![]);
+        let taken = std::cell::Cell::new(0);
+        let take = || {
+            taken.set(taken.get() + 1);
+            true
+        };
+        d.watch(&mut script, None, &|| false, &take).unwrap_err();
+        assert_eq!(taken.get(), 3, "once per wait, including the failing one");
     }
 
     #[test]
