@@ -46,18 +46,22 @@ These are load-bearing and easy to lose in a rewrite:
   With escalating bans (section 5.2) the halving is taken against the TTL that
   was *actually applied* to that ban, not the global `expires`, since the two are
   no longer the same number.
-- **Timestamp dedup.** `process.c` tracks a monotonic high-water mark of
-  `_SOURCE_REALTIME_TIMESTAMP` and discards entries at or below it. Journal
-  rotation replays entries; without this, a rotation re-scores every offender in
-  the buffer.
+- **No replay, by cursor rather than timestamp.** `process.c` discards entries
+  at or below a `_SOURCE_REALTIME_TIMESTAMP` high-water mark so a rotation does
+  not re-score the buffer. flagger does not port the timestamp form: a wall clock
+  stepping back (NTP correction, VM resume, `date`) made it drop every entry
+  until the clock caught up, silently. flagger remembers the cursor of the last
+  entry read instead.
 - **A throttle ban does not set `blocked`.** `block.c:block()` only sets
   `s->blocked = true` when `instant_block == 0`. Short bans stay invisible to the
   prune-at-half-life rule, which is correct -- they carry their own set timeout.
 - **Backend self-heal.** A failed `block()` triggers teardown -> sleep 1 ->
   setup -> retry, three times, then exit. This recovers from someone flushing the
   ruleset out from under the daemon (a `firewall-cmd --reload`, typically).
-- **Rotation handling.** `SD_JOURNAL_INVALIDATE` from `sd_journal_wait()` means
-  reseek to tail.
+- **Rotation handling.** On `SD_JOURNAL_INVALIDATE` tallow reseeks to the tail,
+  skipping whatever arrived since the last drain. flagger seeks back to the
+  last-read cursor and carries on, so nothing is skipped or re-read; only when
+  that entry is gone (vacuumed) does it fall back to the tail, with a warning.
 
 ### 1.2 Defects worth fixing rather than porting
 
@@ -467,6 +471,9 @@ unsafe extern "C" {
     fn sd_journal_seek_tail(j: *mut c_void) -> c_int;
     fn sd_journal_next(j: *mut c_void) -> c_int;
     fn sd_journal_previous(j: *mut c_void) -> c_int;
+    fn sd_journal_get_cursor(j: *mut c_void, cursor: *mut *mut c_char) -> c_int;
+    fn sd_journal_seek_cursor(j: *mut c_void, cursor: *const c_char) -> c_int;
+    fn sd_journal_test_cursor(j: *mut c_void, cursor: *const c_char) -> c_int;
     fn sd_journal_wait(j: *mut c_void, timeout_usec: u64) -> c_int;
     fn sd_journal_get_data(j: *mut c_void, field: *const c_char,
                            data: *mut *const c_void, len: *mut usize) -> c_int;
@@ -475,7 +482,7 @@ unsafe extern "C" {
 
 `journal/mod.rs` wraps that in a `Journal` struct with a `Drop` impl that calls
 `sd_journal_close`, and exposes entries as a safe iterator yielding
-`(message: &str, timestamp: u64)`. All `unsafe` in the crate lives in these two
+messages plus the cursor of the current entry. All `unsafe` in the crate lives in these two
 files. Messages are not guaranteed UTF-8, so the wrapper uses
 `String::from_utf8_lossy` rather than assuming.
 
@@ -710,7 +717,7 @@ Each step builds, tests, and is independently reviewable.
    `tallow/tests/` plus the half-life prune case, which the C has no test for.
 6. **`backend/`.** nft only, behind the `Runner` seam so the exact command
    lines are asserted without root or a firewall.
-7. **`journal/`.** The FFI, the safe wrapper, rotation and dedup handling.
+7. **`journal/`.** The FFI, the safe wrapper, rotation handling by cursor.
 8. **`main.rs`.** Wire it together, signals, `notify.rs`, the loop.
 9. **Packaging.** Unit file, man pages, install rules, `--dry-run` soak against a
    real sshd on a real box before this replaces tallow anywhere.
