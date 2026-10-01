@@ -6,7 +6,7 @@
 mod sys;
 
 use std::error::Error as StdError;
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::io;
 use std::ptr;
@@ -180,13 +180,35 @@ impl Journal {
         Some(String::from_utf8_lossy(&bytes[prefix..]).into_owned())
     }
 
-    /// `_SOURCE_REALTIME_TIMESTAMP` in microseconds, 0 when absent.
-    ///
-    /// The high-water mark behind the dedup in the main loop.
-    pub fn source_timestamp(&self) -> u64 {
-        self.field("_SOURCE_REALTIME_TIMESTAMP")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
+    /// The current entry's cursor; None before the first entry.
+    pub fn cursor(&self) -> Option<String> {
+        let mut raw: *mut c_char = ptr::null_mut();
+        // SAFETY: live handle; `raw` is a valid out-parameter.
+        let r = unsafe { sys::sd_journal_get_cursor(self.ptr, &mut raw) };
+        if r < 0 || raw.is_null() {
+            return None;
+        }
+        // SAFETY: on success `raw` is a NUL-terminated string sd-journal
+        // allocated for us; it is copied, then freed exactly once.
+        let cursor = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+        unsafe { libc::free(raw.cast()) };
+        Some(cursor)
+    }
+
+    /// Stand on the entry `cursor` names, so the next `advance` yields the one
+    /// after it. False when that entry is gone, as after a vacuum.
+    pub fn resume_after(&mut self, cursor: &str) -> Result<bool> {
+        let Ok(c) = CString::new(cursor) else {
+            return Ok(false);
+        };
+        // SAFETY: live handle; `c` is NUL-terminated and outlives the calls.
+        check(unsafe { sys::sd_journal_seek_cursor(self.ptr, c.as_ptr()) }, "sd_journal_seek_cursor")?;
+        if !self.advance()? {
+            return Ok(false);
+        }
+        // SAFETY: as above.
+        let r = check(unsafe { sys::sd_journal_test_cursor(self.ptr, c.as_ptr()) }, "sd_journal_test_cursor")?;
+        Ok(r > 0)
     }
 }
 
@@ -197,7 +219,8 @@ pub trait Source {
     fn advance(&mut self) -> std::result::Result<bool, Self::Error>;
     fn field(&self, name: &str) -> Option<String>;
     fn seek_tail(&mut self) -> std::result::Result<(), Self::Error>;
-    fn source_timestamp(&self) -> u64;
+    fn cursor(&self) -> Option<String>;
+    fn resume_after(&mut self, cursor: &str) -> std::result::Result<bool, Self::Error>;
 }
 
 impl Source for Journal {
@@ -214,8 +237,11 @@ impl Source for Journal {
     fn seek_tail(&mut self) -> Result<()> {
         Journal::seek_tail(self)
     }
-    fn source_timestamp(&self) -> u64 {
-        Journal::source_timestamp(self)
+    fn cursor(&self) -> Option<String> {
+        Journal::cursor(self)
+    }
+    fn resume_after(&mut self, cursor: &str) -> Result<bool> {
+        Journal::resume_after(self, cursor)
     }
 }
 
@@ -244,6 +270,22 @@ mod tests {
             // A container without /var/log/journal is a legitimate outcome.
             Err(e) => eprintln!("skipping: journal unavailable: {e}"),
         }
+    }
+
+    #[test]
+    fn a_cursor_resumes_onto_its_own_entry() {
+        let Ok(mut j) = Journal::open() else {
+            eprintln!("skipping: journal unavailable");
+            return;
+        };
+        j.seek_tail().expect("seek_tail");
+        let Some(c) = j.cursor() else {
+            eprintln!("skipping: no readable entries");
+            return;
+        };
+        assert!(j.resume_after(&c).expect("resume"));
+        assert_eq!(j.cursor().as_deref(), Some(c.as_str()));
+        assert!(!j.resume_after("with\0nul").unwrap());
     }
 
     #[test]

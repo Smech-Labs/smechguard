@@ -1,6 +1,6 @@
 //! Raw sd-journal bindings.
 //!
-//! The whole binding, hand-written rather than pulled in as a crate: ten
+//! The whole binding, hand-written rather than pulled in as a crate: thirteen
 //! functions against a library flagger already has to link. This file and
 //! `mod.rs` contain all the `unsafe` in the tree.
 //!
@@ -40,6 +40,12 @@ unsafe extern "C" {
     pub fn sd_journal_seek_head(j: *mut sd_journal) -> c_int;
     pub fn sd_journal_next(j: *mut sd_journal) -> c_int;
     pub fn sd_journal_previous(j: *mut sd_journal) -> c_int;
+
+    /// Allocates a NUL-terminated string the caller releases with `free`.
+    pub fn sd_journal_get_cursor(j: *mut sd_journal, cursor: *mut *mut c_char) -> c_int;
+    pub fn sd_journal_seek_cursor(j: *mut sd_journal, cursor: *const c_char) -> c_int;
+    /// Positive when the current entry is the one `cursor` names.
+    pub fn sd_journal_test_cursor(j: *mut sd_journal, cursor: *const c_char) -> c_int;
 
     /// `timeout_usec` of `u64::MAX` blocks indefinitely.
     pub fn sd_journal_wait(j: *mut sd_journal, timeout_usec: u64) -> c_int;

@@ -27,8 +27,6 @@ pub struct Daemon<B: Backend> {
     tracker: Tracker,
     backend: B,
     dry_run: bool,
-    /// Monotonic high-water mark of `_SOURCE_REALTIME_TIMESTAMP`.
-    last_timestamp: u64,
     /// Fields any group filters on, read once per entry.
     fields: Vec<String>,
     bans: u64,
@@ -47,7 +45,6 @@ impl<B: Backend> Daemon<B> {
             tracker,
             backend,
             dry_run,
-            last_timestamp: 0,
             fields,
             bans: 0,
             at_cap: false,
@@ -58,20 +55,10 @@ impl<B: Backend> Daemon<B> {
     ///
     /// `entry` reads a journal field off the current entry. Splitting this from
     /// the loop is what lets the whole scoring path be tested without a journal.
-    pub fn process<F>(&mut self, msg: &str, timestamp: u64, entry: F, now: Instant) -> Vec<Action>
+    pub fn process<F>(&mut self, msg: &str, entry: F, now: Instant) -> Vec<Action>
     where
         F: Fn(&str) -> Option<String>,
     {
-        // Journal rotation replays entries. Without this, a rotation re-scores
-        // every offender still in the buffer. Equal timestamps are kept: two
-        // messages can share a microsecond.
-        if timestamp > 0 {
-            if timestamp < self.last_timestamp {
-                return Vec::new();
-            }
-            self.last_timestamp = timestamp;
-        }
-
         // Read each filtered field once, then answer every group from the cache.
         let cache: Vec<(&str, Option<String>)> = self
             .fields
@@ -264,6 +251,9 @@ impl<B: Backend> Daemon<B> {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut last_ping = Instant::now();
         let mut last_save = Instant::now();
+        // The last entry read, by cursor rather than wall clock: a clock step
+        // must never make flagger skip or re-read anything.
+        let mut last = journal.cursor();
 
         loop {
             let wait = journal.wait(POLL);
@@ -283,25 +273,34 @@ impl<B: Backend> Daemon<B> {
                 Ok(crate::journal::Wait::Invalidate) => {
                     // Not just rotation: sd_journal_wait reports Invalidate
                     // whenever journal files are added or removed anywhere, which
-                    // on a busy host is routine. Reseek quietly rather than
-                    // logging an incident several times an hour.
-                    journal.seek_tail()?;
+                    // on a busy host is routine. Resume after the last entry read,
+                    // so nothing in between goes unscored and nothing is re-read.
+                    let resumed = match last.as_deref() {
+                        Some(c) => journal.resume_after(c)?,
+                        None => false,
+                    };
+                    if !resumed {
+                        if last.is_some() {
+                            logwarn!("journal position lost (vacuumed?); resuming at the tail");
+                        }
+                        journal.seek_tail()?;
+                    }
                 }
                 Ok(_) => {}
             }
 
             while journal.advance()? {
+                last = journal.cursor().or(last);
                 let Some(msg) = journal.field("MESSAGE") else {
                     continue;
                 };
-                let ts = journal.source_timestamp();
                 let now = Instant::now();
 
                 // Borrow the journal for the field lookups, then apply outside
                 // the borrow so `self` is free to mutate.
                 let actions = {
                     let j = &*journal;
-                    self.process(&msg, ts, |f| j.field(f), now)
+                    self.process(&msg, |f| j.field(f), now)
                 };
                 for a in &actions {
                     self.apply(a)?;
@@ -378,7 +377,6 @@ mod tests {
         let now = Instant::now();
         let acts = d.process(
             "Invalid user admin from 192.0.2.10 port 55232",
-            1000,
             sshd,
             now,
         );
@@ -397,10 +395,10 @@ mod tests {
         // nothing, because the dovecot group does not claim the entry.
         let line = "pam_unix(dovecot:auth): authentication failure; logname= uid=0 \
                     euid=0 tty=dovecot ruser=a@b rhost=192.0.2.14";
-        assert!(d.process(line, 1000, sshd, now).is_empty());
+        assert!(d.process(line, sshd, now).is_empty());
 
         // The same message with the right identifier does score.
-        let acts = d.process(line, 2000, dovecot, now);
+        let acts = d.process(line, dovecot, now);
         assert_eq!(acts.len(), 1);
     }
 
@@ -410,53 +408,18 @@ mod tests {
         let now = Instant::now();
         let acts = d.process(
             "Invalid user admin from 192.0.2.10 port 55232",
-            1000,
             |_| Some("cron".to_string()),
             now,
         );
         assert!(acts.is_empty());
     }
 
-    /// Rotation replays entries; without the high-water mark every offender in
-    /// the buffer is re-scored.
-    #[test]
-    fn replayed_entries_are_discarded() {
-        let mut d = daemon(true);
-        let now = Instant::now();
-        let line = "Invalid user admin from 192.0.2.10 port 55232";
-
-        assert_eq!(d.process(line, 5000, sshd, now).len(), 1);
-        // Older than the high-water mark: a replay.
-        assert!(d.process(line, 4000, sshd, now).is_empty());
-        // Newer: genuine.
-        assert_eq!(d.process(line, 6000, sshd, now).len(), 1);
-    }
-
-    /// Two messages can share a microsecond, so equal timestamps are not
-    /// replays. tallow's comparison had the same property.
-    #[test]
-    fn an_equal_timestamp_is_not_a_replay() {
-        let mut d = daemon(true);
-        let now = Instant::now();
-        let line = "Invalid user admin from 192.0.2.10 port 55232";
-        assert_eq!(d.process(line, 5000, sshd, now).len(), 1);
-        assert_eq!(d.process(line, 5000, sshd, now).len(), 1);
-    }
-
-    #[test]
-    fn entries_without_a_timestamp_still_score() {
-        let mut d = daemon(true);
-        let now = Instant::now();
-        let line = "Invalid user admin from 192.0.2.10 port 55232";
-        assert_eq!(d.process(line, 0, sshd, now).len(), 1);
-    }
-
     #[test]
     fn a_v4_mapped_address_and_its_v4_form_are_one_record() {
         let mut d = daemon(true);
         let now = Instant::now();
-        d.process("Invalid user admin from ::ffff:203.0.113.9 port 1", 1000, sshd, now);
-        d.process("Invalid user admin from 203.0.113.9 port 1", 1001, sshd, now);
+        d.process("Invalid user admin from ::ffff:203.0.113.9 port 1", sshd, now);
+        d.process("Invalid user admin from 203.0.113.9 port 1", sshd, now);
         assert_eq!(d.tracker.len(), 1);
     }
 
@@ -464,10 +427,9 @@ mod tests {
     fn allowlisted_sources_are_never_banned() {
         let mut d = daemon(true);
         let mut now = Instant::now();
-        for i in 0..50 {
+        for _ in 0..50 {
             let acts = d.process(
                 "Failed password for root from 10.1.2.3 port 22 ssh2",
-                1000 + i,
                 sshd,
                 now,
             );
@@ -485,16 +447,14 @@ mod tests {
         let mut d = Daemon::new(cfg, rules(), backend, false);
 
         let mut now = Instant::now();
-        let mut ts = 1000;
         let line = "Failed password for root from 192.0.2.99 port 22 ssh2";
 
         // score 0.5 per match, so the second one crosses 1.0.
         for _ in 0..2 {
-            let acts = d.process(line, ts, sshd, now);
+            let acts = d.process(line, sshd, now);
             for a in &acts {
                 d.apply(a).unwrap();
             }
-            ts += 1;
         }
 
         let calls = &d.backend.runner.calls;
@@ -507,11 +467,10 @@ mod tests {
         now += Duration::from_secs(3601);
         d.tracker.prune(now);
         for _ in 0..2 {
-            let acts = d.process(line, ts, sshd, now);
+            let acts = d.process(line, sshd, now);
             for a in &acts {
                 d.apply(a).unwrap();
             }
-            ts += 1;
         }
         let args = d.backend.runner.calls.last().unwrap().args.join(" ");
         assert!(args.contains("timeout 7200s"), "second offense is 2h: {args}");
@@ -550,24 +509,21 @@ mod tests {
         let mut d = daemon(true);
         let now = Instant::now();
         let line = |a: &str| format!("Failed password for root from {a} port 22 ssh2");
-        let mut ts = 1000;
 
-        let count_bans = |d: &mut Daemon<Nft<Recorder>>, addr: &str, ts: u64| {
-            d.process(&line(addr), ts, sshd, now)
+        let count_bans = |d: &mut Daemon<Nft<Recorder>>, addr: &str| {
+            d.process(&line(addr), sshd, now)
                 .into_iter()
                 .filter(|a| matches!(a, Action::Ban { .. }))
                 .collect::<Vec<_>>()
         };
 
         // A clean /24: the first host needs two lines to reach 1.0.
-        assert!(count_bans(&mut d, "203.0.113.20", ts).is_empty());
-        ts += 1;
-        let first = count_bans(&mut d, "203.0.113.20", ts);
+        assert!(count_bans(&mut d, "203.0.113.20").is_empty());
+        let first = count_bans(&mut d, "203.0.113.20");
         assert_eq!(first.len(), 1, "two lines should ban the first host");
-        ts += 1;
 
         // A different host in the same /24, seen for the very first time.
-        let second = count_bans(&mut d, "203.0.113.21", ts);
+        let second = count_bans(&mut d, "203.0.113.21");
         assert_eq!(second.len(), 1, "one line must be enough here");
         match &second[0] {
             Action::Ban { ttl, offense, neighbours, .. } => {
@@ -598,8 +554,8 @@ mod tests {
 
         let now = Instant::now();
         let line = "Failed password for root from 203.0.113.50 port 22 ssh2";
-        for ts in 0..2u64 {
-            let acts = d.process(line, 1000 + ts, sshd, now);
+        for _ in 0..2 {
+            let acts = d.process(line, sshd, now);
             for a in &acts {
                 d.apply(a).unwrap();
             }
@@ -629,7 +585,7 @@ mod tests {
         // the subnet counter survived too.
         let now = Instant::now();
         let line = "Failed password for root from 203.0.113.51 port 22 ssh2";
-        let acts = second.process(line, 5000, sshd, now);
+        let acts = second.process(line, sshd, now);
         match acts.iter().find(|a| matches!(a, Action::Ban { .. })) {
             Some(Action::Ban { neighbours, ttl, .. }) => {
                 assert_eq!(*neighbours, 1, "the /24's history survived the restart");
@@ -719,8 +675,8 @@ mod tests {
         let mut d = daemon(true);
         let mut now = Instant::now();
         let line = "Failed password for root from 192.0.2.99 port 22 ssh2";
-        for i in 0..10 {
-            let acts = d.process(line, 1000 + i, sshd, now);
+        for _ in 0..10 {
+            let acts = d.process(line, sshd, now);
             for a in &acts {
                 d.apply(a).unwrap();
             }
@@ -747,7 +703,11 @@ mod tests {
         steps: VecDeque<(Wait, Vec<Entry>)>,
         batch: VecDeque<Entry>,
         current: Option<Entry>,
+        read: u32,
         reseeks: u32,
+        resumes: u32,
+        /// The journal vacuumed the last-read entry away.
+        lost: bool,
     }
 
     impl Script {
@@ -767,6 +727,7 @@ mod tests {
         }
         fn advance(&mut self) -> io::Result<bool> {
             self.current = self.batch.pop_front();
+            self.read += u32::from(self.current.is_some());
             Ok(self.current.is_some())
         }
         fn field(&self, name: &str) -> Option<String> {
@@ -778,8 +739,12 @@ mod tests {
             self.batch.clear();
             Ok(())
         }
-        fn source_timestamp(&self) -> u64 {
-            self.field("_SOURCE_REALTIME_TIMESTAMP").and_then(|s| s.parse().ok()).unwrap_or(0)
+        fn cursor(&self) -> Option<String> {
+            (self.read > 0).then(|| self.read.to_string())
+        }
+        fn resume_after(&mut self, _: &str) -> io::Result<bool> {
+            self.resumes += 1;
+            Ok(!self.lost)
         }
     }
 
@@ -815,13 +780,52 @@ mod tests {
         assert!(d.tracker.is_empty());
     }
 
+    /// An Invalidate is routine; the entries behind it must still score.
     #[test]
-    fn invalidate_reseeks_and_drops_the_stale_batch() {
+    fn invalidate_resumes_after_the_last_entry_read() {
+        let mut d = daemon(true);
+        let mut script = Script::default()
+            .step(Wait::Append, vec![sshd_entry("192.0.2.4")])
+            .step(Wait::Invalidate, vec![sshd_entry("192.0.2.5")]);
+        watch(&mut d, &mut script).unwrap_err();
+        assert_eq!((script.resumes, script.reseeks), (1, 0));
+        assert_eq!(d.tracker.len(), 2);
+    }
+
+    #[test]
+    fn a_lost_position_falls_back_to_the_tail() {
+        let mut d = daemon(true);
+        let mut script = Script { lost: true, ..Script::default() }
+            .step(Wait::Append, vec![sshd_entry("192.0.2.4")])
+            .step(Wait::Invalidate, vec![sshd_entry("192.0.2.5")]);
+        watch(&mut d, &mut script).unwrap_err();
+        assert_eq!((script.resumes, script.reseeks), (1, 1));
+        assert_eq!(d.tracker.len(), 1);
+    }
+
+    #[test]
+    fn invalidate_before_any_entry_reseeks() {
         let mut d = daemon(true);
         let mut script = Script::default().step(Wait::Invalidate, vec![sshd_entry("192.0.2.5")]);
         watch(&mut d, &mut script).unwrap_err();
-        assert_eq!(script.reseeks, 1);
+        assert_eq!((script.resumes, script.reseeks), (0, 1));
         assert!(d.tracker.is_empty());
+    }
+
+    /// The wall clock is not consulted: entries stamped back in time, as after
+    /// an NTP step or a VM resume, score like any other.
+    #[test]
+    fn a_clock_step_backwards_does_not_drop_entries() {
+        let stamped = |ts: &str| {
+            let mut e = sshd_entry("192.0.2.99");
+            e.push(("_SOURCE_REALTIME_TIMESTAMP", ts.to_string()));
+            e
+        };
+        let mut d = daemon(false);
+        let mut script =
+            Script::default().step(Wait::Append, vec![stamped("9000000000"), stamped("1000")]);
+        watch(&mut d, &mut script).unwrap_err();
+        assert_eq!(d.bans, 1);
     }
 
     #[test]
