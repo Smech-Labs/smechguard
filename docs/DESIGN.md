@@ -554,7 +554,9 @@ Teardown stays the one-liner it already is: `nft delete table inet flagger`.
 The self-heal retry from `block.c` is a wrapper around `block` rather than
 anything the impl knows about: on failure, teardown -> setup -> retry, three
 times, then give up. It is what recovers when someone flushes the ruleset out
-from under the daemon.
+from under the daemon. With `manage_rules = false` teardown and setup are no-ops,
+so the three rounds are plain re-blocks that can still absorb a transient nft
+failure; the log says "retrying" rather than "re-initializing" for them.
 
 ### 5.6 State across restarts
 
@@ -612,6 +614,9 @@ The cache is an optimisation, never a requirement: missing, unreadable, corrupt,
 or from a future `version` are all a warning and an empty tracker. The
 alternative -- refusing to start because a cache file is bad -- would leave the
 host with no filtering at all, which is strictly worse than a forgotten score.
+A saved score that is NaN, infinite or negative is narrower damage: that score
+loads as 0, the record keeps its offenses and ban timers, and the load logs one
+warning per file with the count.
 
 ### 5.7 Process integration
 
