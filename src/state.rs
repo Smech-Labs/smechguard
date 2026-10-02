@@ -174,14 +174,35 @@ pub fn load(path: &Path) -> Result<Option<Snapshot>, Error> {
         Err(source) => return Err(Error::Read { path: path.to_path_buf(), source }),
     };
 
-    let file: File = toml::from_str(&text)
+    let mut file: File = toml::from_str(&text)
         .map_err(|source| Error::Parse { path: path.to_path_buf(), source })?;
 
     if file.version != VERSION {
         return Err(Error::Version { path: path.to_path_buf(), found: file.version });
     }
 
+    let clamped = clamp_scores(&mut file);
+    if clamped > 0 {
+        crate::notify::logwarn!(
+            "{}: {clamped} saved score(s) not finite or negative, loaded as 0",
+            path.display()
+        );
+    }
+
     Ok(Some(age(file, unix_now())))
+}
+
+/// Zero every score that is NaN, infinite or negative, keeping the rest of the
+/// record (bans included); returns how many were zeroed.
+fn clamp_scores(file: &mut File) -> usize {
+    let mut n = 0;
+    for h in &mut file.host {
+        if !h.score.is_finite() || h.score < 0.0 {
+            h.score = 0.0;
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Subtract the downtime from every remaining value.
@@ -440,6 +461,42 @@ mod tests {
         // Wall clock is now *earlier* than when the file was written.
         let out = age(file, 1_000_000);
         assert_eq!(out.hosts[0].score_in, 3600, "no time is credited, none is lost");
+    }
+
+    #[test]
+    fn non_finite_and_negative_scores_load_as_zero_and_keep_their_bans() {
+        let dir = std::env::temp_dir().join(format!("flagger-nan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.toml");
+        let host = |ip: &str, score: &str| {
+            format!(
+                "[[host]]\nip = \"{ip}\"\nscore = {score}\noffenses = 1\nscore_in = 3600\n\
+                 ban_applied = 7200\nban_short_in = 3600\nban_ends_in = 7200\n"
+            )
+        };
+        let text = format!(
+            "version = 1\nsaved = {}\n{}{}{}{}",
+            unix_now(),
+            host("192.0.2.1", "nan"),
+            host("192.0.2.2", "inf"),
+            host("192.0.2.3", "-5.0"),
+            host("192.0.2.4", "0.5"),
+        );
+        std::fs::write(&path, text).unwrap();
+
+        let mut file: File = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(clamp_scores(&mut file), 3);
+
+        let out = load(&path).expect("load").expect("some");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(out.hosts.len(), 4);
+        for h in &out.hosts {
+            let want = if h.ip == ip("192.0.2.4") { 0.5 } else { 0.0 };
+            assert_eq!(h.score, want, "{}", h.ip);
+            let b = h.ban.expect("the ban survives");
+            assert_eq!(b.applied, 7200);
+            assert!(b.ends_in > 7000 && b.short_in > 3400, "{b:?}");
+        }
     }
 
     #[test]
