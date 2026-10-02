@@ -122,6 +122,11 @@ pub trait Backend {
     /// One method, not tallow's `block`/`block6` pair: `IpAddr` already carries
     /// the family, so the split belongs inside the impl.
     fn block(&mut self, ip: IpAddr, ttl: Duration) -> Result<()>;
+
+    /// False when setup and teardown are no-ops because the admin owns the ruleset.
+    fn manages_rules(&self) -> bool {
+        true
+    }
 }
 
 /// Retry a failed block by rebuilding the ruleset, as `block.c:block()` does.
@@ -139,7 +144,8 @@ pub fn block_with_retry<B: Backend>(b: &mut B, ip: IpAddr, ttl: Duration) -> Res
     };
 
     for _ in 0..TRIES {
-        eprintln!("<4>flagger: backend {} failed, re-initializing: {last}", b.name());
+        let action = if b.manages_rules() { "re-initializing" } else { "retrying" };
+        eprintln!("<4>flagger: backend {} failed, {action}: {last}", b.name());
         b.teardown()?;
         b.setup()?;
         match b.block(ip, ttl) {

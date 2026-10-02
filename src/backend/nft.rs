@@ -108,6 +108,10 @@ impl<R: Runner> Backend for Nft<R> {
             .run(&self.bin, &["delete", "table", "inet", TABLE], None)
     }
 
+    fn manages_rules(&self) -> bool {
+        self.manage
+    }
+
     fn block(&mut self, ip: IpAddr, ttl: Duration) -> Result<()> {
         let set = match ip {
             IpAddr::V4(_) => SET_V4,
@@ -323,6 +327,23 @@ mod tests {
         assert!(seq[1].starts_with("delete table"));
         assert_eq!(seq[2], "-f -");
         assert!(seq[3].starts_with("add element"));
+    }
+
+    #[test]
+    fn an_unmanaged_backend_still_retries_the_block() {
+        let mut c = cfg();
+        c.manage_rules = false;
+        let mut n = Nft::new(Recorder::default(), &c, true);
+        assert!(!n.manages_rules());
+        n.runner.fail_next.push("add".to_string());
+        n.runner.fail_next.push("add".to_string());
+
+        block_with_retry(&mut n, ip("192.0.2.1"), Duration::from_secs(3600))
+            .expect("the third block should land");
+
+        let seq: Vec<String> = (0..n.runner.calls.len()).map(|i| n.runner.args_of(i)).collect();
+        assert_eq!(seq.len(), 3, "three blocks, no teardown or setup: {seq:?}");
+        assert!(seq.iter().all(|a| a.starts_with("add element")), "{seq:?}");
     }
 
     #[test]
