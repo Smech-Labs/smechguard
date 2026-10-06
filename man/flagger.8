@@ -1,10 +1,10 @@
 .TH "FLAGGER" 8
 
-.SH "flagger"
+.SH "NAME"
 .PP
-Ban hosts that abuse services, by watching the systemd journal\.
+flagger \- ban hosts that abuse services, by watching the systemd journal
 
-.SS "SYNOPSIS"
+.SH "SYNOPSIS"
 .PP
 \f[CR]flagger\f[R] [\f[CR]\-\-config\f[R] \f[I]PATH\f[R]] [\f[CR]\-\-rules\-dir\f[R] \f[I]DIR\f[R]]\.\.\. [\f[CR]\-\-dry\-run\f[R]]
 .PP
@@ -12,119 +12,59 @@ Ban hosts that abuse services, by watching the systemd journal\.
 .PP
 \f[CR]flagger \-\-test\f[R] \f[I]LINE\f[R] [\f[CR]\-\-rules\-dir\f[R] \f[I]DIR\f[R]]\.\.\.
 
-.SS "DESCRIPTION"
+.SH "DESCRIPTION"
 .PP
-\f[CR]flagger\f[R] attaches to the systemd journal, filters it down to the services its
-rules care about, and matches each message against a set of regular
-expressions\. A match extracts the source IP address and adds a score to that
-address's running total\. When the total reaches 1\.0 the address is added to an
-nftables set, and packets from it are dropped until the set entry expires\.
+Put sshd on a public address and within minutes something is guessing
+passwords at it\. It won't get in if your passwords are any good, but it fills
+your journal, it burns CPU on key exchanges, and it never stops\. \f[CR]flagger\f[R]
+makes it stop, for a while\.
 .PP
-Repeat offenders are banned for longer each time, and an address in a network
-that has already produced bans is treated more harshly than one from a quiet
-part of the internet\. Both of those survive a restart and a reboot\.
-.PP
-\f[CR]flagger\f[R] is a rewrite of tallow(1), and follows the same design: the journal
-does the filtering, regular expressions do the matching, and the firewall does
-the blocking\.
+It reads the systemd journal, picks out the messages that say somebody is up
+to no good, and once an address has done enough of that, it drops every packet
+from it in the firewall\. The journal does the filtering, regular expressions do
+the matching, and nftables does the blocking\. That's the whole design, and it's
+the same one tallow(1) had\. \f[CR]flagger\f[R] is a rewrite of it\.
 
-.SS "MODES"
+.SS "How does it decide?"
 .PP
-With no mode flag, \f[CR]flagger\f[R] runs as a daemon\. The other two modes exist so
-rules can be developed and verified without root, without the journal, and
-without touching the firewall\.
-.TP
-\f[B]\f[CB]\-\-check\f[B]\f[R]
-Parse \f[CR]flagger\.toml\f[R] and every rule file, print the resolved configuration
-and rule inventory, and exit\. Exits non\-zero if anything fails to parse or if
-no rules were loaded\. This is what to run after editing configuration and
-before restarting the service\.
-.TP
-\f[B]\f[CB]\-\-test\f[B] \f[BI]LINE\f[B]\f[R]
-Report every rule that matches \f[I]LINE\f[R], the score and ban each carries, the
-address extracted, and the pattern as written in its file\. See EXIT STATUS\.
+Each rule file names a service and a list of patterns\. A message from that
+service that matches a pattern gives up an IP address, and that address gets
+the rule's \f[CR]score\f[R] added to its running total\. When the total reaches 1\.0, the
+address is banned: it goes into an nftables set, and packets from it are
+dropped until the set entry expires\.
+.PP
+More than one rule can match a message, and then all of their scores count\. An
+sshd root password failure matches both the general failure rule and the
+root\-specific one, and that's on purpose\.
+.PP
+A rule can also carry a \f[CR]ban\f[R]\. That drops the address for a short fixed time on
+\f[I]every\f[R] match, without touching the score\. tallow(1) called this a throttle\.
+It's for messages that are suspicious on their own but not conclusive\.
+.PP
+The rule format is in flagger\.rules(5)\.
 
-.SS "OPTIONS"
-.TP
-\f[B]\f[CB]\-\-config\f[B] \f[BI]PATH\f[B]\f[R]
-Read configuration from \f[I]PATH\f[R] instead of \f[CR]/etc/flagger/flagger\.toml\f[R]\. A
-missing default config is not an error and yields built\-in defaults; a
-missing \f[I]PATH\f[R] named here is an error, because you asked for it by name\.
-.TP
-\f[B]\f[CB]\-\-rules\-dir\f[B] \f[BI]DIR\f[B]\f[R]
-Read rules from \f[I]DIR\f[R]\. May be given more than once; directories are searched
-in order and a file name seen in a later directory replaces the same file
-name from an earlier one\. Giving this at all replaces the default search
-path entirely\.
-.TP
-\f[B]\f[CB]\-\-dry\-run\f[B]\f[R]
-Score messages and log every decision, but never create firewall rules, ban
-anything, or tear anything down\. State is still read and written\. Use this
-to find out what \f[CR]flagger\f[R] would have done to your users before letting it
-do it\.
-.TP
-\f[B]\f[CB]\-V\f[B], \f[CB]\-\-version\f[B]\f[R]
-Print the version and exit\.
-.TP
-\f[B]\f[CB]\-h\f[B], \f[CB]\-\-help\f[B]\f[R]
-Print usage and exit\.
+.SS "Doesn't it just come back an hour later?"
+.PP
+Usually, yes\. So repeat offenders get longer bans each time\. The first ban
+lasts \f[CR]expires\f[R], and each one after that is \f[CR]escalate\.factor\f[R] times longer, up
+to \f[CR]escalate\.max\f[R]\. An address is forgotten \f[CR]escalate\.forget\f[R] after its last ban
+ended, and then its ladder starts from the bottom again\.
+.PP
+Offenders are also grouped by network: an IPv4 \f[CR]/24\f[R] and an IPv6 \f[CR]/64\f[R] by
+default\. Bans already earned in a network make every other address in it score
+higher, and push that address further up its own ladder\. A first offense next
+to three banned neighbours is banned as if it were a fourth offense\.
+.PP
+That never bans an address that has done nothing itself\. The penalty is a
+multiplier, and any multiple of no activity is still none\. See \f[CR][subnet]\f[R] in
+flagger\.toml(5)\.
+.PP
+Both the ladder and the neighbourhood history are kept in a state file, so a
+restart or a reboot doesn't hand every offender a clean slate\.
 
-.SS "EXIT STATUS"
+.SS "What does it do to my firewall?"
 .PP
-In daemon and \f[CR]\-\-check\f[R] mode, \f[CR]0\f[R] on success and \f[CR]1\f[R] on failure\.
-.PP
-\f[CR]\-\-test\f[R] distinguishes three outcomes, so a rule test suite can be scripted
-around it:
-.TP
-\f[B]\f[CB]0\f[B]\f[R]
-A rule matched and extracted a valid address\.
-.TP
-\f[B]\f[CB]1\f[B]\f[R]
-No rule matched the line\. An ordinary answer, not necessarily a fault\.
-.TP
-\f[B]\f[CB]2\f[B]\f[R]
-A rule matched but what it captured is not an IP address\. This is a bug in
-that rule \-\- its pattern is matching text it should not\.
-
-.SS "SIGNALS"
-.TP
-\f[B]\f[CB]SIGTERM\f[B], \f[CB]SIGINT\f[B]\f[R]
-Remove the firewall rules created at startup, write the state file, and
-exit\. Existing bans are lost from the firewall on a clean shutdown, but are
-restored from the state file when \f[CR]flagger\f[R] starts again\.
-.TP
-\f[B]\f[CB]SIGUSR1\f[B]\f[R]
-Write the tracking table to the journal: every address being watched, its
-score, its offense count, how long any ban has left, and the neighbourhood
-it belongs to, followed by the per\-subnet ban counts\. Unlike tallow(1), this
-works in ordinary builds\.
-
-.SS "HOW SCORING WORKS"
-.PP
-Each rule carries a \f[CR]score\f[R]\. Every match adds that score to the address's
-total, and reaching 1\.0 issues a ban\. Several rules may match one message, in
-which case their scores all apply \-\- an sshd root password failure matches both
-the general failure rule and the root\-specific one\.
-.PP
-A rule may also carry \f[CR]ban\f[R], which drops the address for a short fixed period
-on \f[I]every\f[R] match without touching the score\. tallow(1) called this a throttle\.
-It is meant for messages that are individually suspicious but not conclusive\.
-.PP
-Ban length starts at \f[CR]expires\f[R] and multiplies by \f[CR]escalate\.factor\f[R] for each
-further offense, up to \f[CR]escalate\.max\f[R]\. An address is forgotten \f[CR]escalate\.forget\f[R]
-after its last ban ended, at which point the ladder resets\.
-.PP
-Offenders are also aggregated by network \-\- IPv4 \f[CR]/24\f[R] and IPv6 \f[CR]/64\f[R] by
-default\. Bans already earned in a network both scale the score of anything else
-in it and add rungs to that address's ladder, so a first offense next to three
-banned neighbours is banned as if it were a fourth offense\. This never bans an
-address that has done nothing itself: the penalty is a multiplier, and any
-multiple of no activity is still none\. See flagger\.toml(5), \f[CR][subnet]\f[R]\.
-
-.SS "THE FIREWALL"
-.PP
-\f[CR]flagger\f[R] creates one nftables table and manages it for the lifetime of the
-daemon:
+It creates one nftables table and manages it for as long as the daemon runs:
 .RS
 .PP
 .nf
@@ -136,34 +76,104 @@ table inet flagger
 .RE
 .PP
 Two rules in the chain drop traffic whose source address is in the matching
-set\. Banned addresses are set elements carrying their own timeout, so the
-kernel expires them without \f[CR]flagger\f[R] having to\.
+set\. A banned address is a set element with its own timeout, so the kernel
+expires it, not \f[CR]flagger\f[R]\.
 .PP
-The table is created at startup and deleted on a clean shutdown\. Set
-\f[CR]manage_rules = false\f[R] in flagger\.toml(5) to own the ruleset yourself; that
-page lists the exact commands to create it by hand\.
+The table is created at startup and deleted on a clean shutdown\. If you'd
+rather own the ruleset yourself, set \f[CR]manage_rules = false\f[R] in flagger\.toml(5)\.
+That page lists the exact commands to build it by hand\.
 .PP
-\f[CR]flagger\f[R] needs \f[CR]CAP_NET_ADMIN\f[R] and an \f[CR]nft\f[R] binary\. It has no other privileged
-requirements, and the shipped unit drops everything else\.
+\f[CR]flagger\f[R] needs \f[CR]CAP_NET_ADMIN\f[R] and an \f[CR]nft\f[R] binary, and nothing else that's
+privileged\. The shipped unit drops everything else\. If \f[CR]nft\f[R] doesn't work at
+startup, the daemon refuses to start rather than run without teeth\.
 
-.SS "FILES"
+.SH "OPTIONS"
+.PP
+With no mode flag, \f[CR]flagger\f[R] runs as the daemon\. The two modes exist so you
+can work on rules and configuration without root, without the journal, and
+without touching the firewall\.
+.TP
+\f[B]\f[CB]\-\-check\f[B]\f[R]
+Parse flagger\.toml(5) and every rule file, print the resolved
+configuration and the rule inventory, and exit\. It exits non\-zero if
+anything fails to parse, or if no rules were loaded at all\. Run this after
+every edit, before you restart the service\.
+.TP
+\f[B]\f[CB]\-\-test\f[B] \f[BI]LINE\f[B]\f[R]
+Run \f[I]LINE\f[R] past every loaded rule, whatever service the rule is for, and
+report each one that matches: its score, its ban, the address it pulled
+out, and the pattern as written in its file\. See EXIT STATUS\.
+.TP
+\f[B]\f[CB]\-\-config\f[B] \f[BI]PATH\f[B]\f[R]
+Read the configuration from \f[I]PATH\f[R] instead of \f[CR]/etc/flagger/flagger\.toml\f[R]\.
+A missing default config isn't an error, you just get the built\-in
+defaults\. A missing \f[I]PATH\f[R] that you named here is an error, because you
+asked for it by name\.
+.TP
+\f[B]\f[CB]\-\-rules\-dir\f[B] \f[BI]DIR\f[B]\f[R]
+Read rules from \f[I]DIR\f[R]\. Can be repeated\. Directories are read in order, and
+a file name in a later directory replaces the same file name from an
+earlier one\. Passing this at all replaces the default search path
+entirely, and a directory you name here has to exist\.
+.TP
+\f[B]\f[CB]\-\-dry\-run\f[B]\f[R]
+Score messages and log every decision, but never create firewall rules,
+ban anything, or tear anything down\. The state file is still read and
+written\. Use this to find out what \f[CR]flagger\f[R] would have done to your users
+before you let it do it\.
+.TP
+\f[B]\f[CB]\-V\f[B], \f[CB]\-\-version\f[B]\f[R]
+Print the version and exit\.
+.TP
+\f[B]\f[CB]\-h\f[B], \f[CB]\-\-help\f[B]\f[R]
+Print usage and exit\.
+
+.SH "SIGNALS"
+.TP
+\f[B]\f[CB]SIGTERM\f[B], \f[CB]SIGINT\f[B]\f[R]
+Write the state file, remove the firewall table created at startup, and
+exit\. The bans leave the firewall with it, but they come back from the
+state file when \f[CR]flagger\f[R] starts again\.
+.TP
+\f[B]\f[CB]SIGUSR1\f[B]\f[R]
+Write the tracking table to the journal: every address being watched, its
+score, its offense count, how long any ban has left, and the neighbourhood
+it's in, followed by the ban count of each tracked network\. Unlike
+tallow(1), this works in ordinary builds\.
+
+.SH "EXIT STATUS"
+.PP
+In daemon and \f[CR]\-\-check\f[R] mode, \f[CR]0\f[R] on success and \f[CR]1\f[R] on failure\.
+.PP
+\f[CR]\-\-test\f[R] has three outcomes, so you can script a rule test suite around it:
+.TP
+\f[B]\f[CB]0\f[B]\f[R]
+A rule matched and pulled out a valid address\.
+.TP
+\f[B]\f[CB]1\f[B]\f[R]
+No rule matched the line\. That's an answer, not necessarily a fault\.
+.TP
+\f[B]\f[CB]2\f[B]\f[R]
+A rule matched, but what it captured isn't an IP address\. That's a bug in
+the rule: its pattern is matching text it shouldn't\.
+
+.SH "FILES"
 .TP
 \f[B]\f[CB]/etc/flagger/flagger\.toml\f[B]\f[R]
 Configuration\. Optional\. See flagger\.toml(5)\.
 .TP
 \f[B]\f[CB]/etc/flagger/rules\.d/*\.toml\f[B]\f[R]
-Local rules, and overrides of shipped ones by file name\.
+Your own rules, and overrides of shipped ones by file name\.
 .TP
 \f[B]\f[CB]/usr/share/flagger/rules\.d/*\.toml\f[B]\f[R]
-Rules shipped with the package\. Do not edit these; a file of the same name
-under \f[CR]/etc\f[R] replaces one here entirely\.
+Rules shipped with the package\. Don't edit these\. A file with the same
+name under \f[CR]/etc\f[R] replaces one here entirely\.
 .TP
 \f[B]\f[CB]/var/lib/flagger/state\.toml\f[B]\f[R]
-Scores, offense counts and per\-network history, so a restart or a reboot
-does not hand every offender a clean slate\. Written on exit and periodically
-while running\. Losing this file costs accuracy, not correctness\.
+Scores, offense counts and per\-network history\. Written on exit and
+periodically while running\. Losing it costs accuracy, not correctness\.
 
-.SS "EXAMPLES"
+.SH "EXAMPLES"
 .PP
 Check the configuration after editing it:
 .RS
@@ -173,18 +183,20 @@ flagger \-\-check
 .fi
 .RE
 .PP
-Find out whether a log line would be caught, and by what:
+Find out whether a log line would be caught, and by which rule:
 .RS
 .PP
 .nf
-flagger \-\-test \(aqInvalid user admin from 192\.0\.2\.10 port 55232\(aq
+$ flagger \-\-test \(aqInvalid user admin from 192\.0\.2\.10 port 55232\(aq
 sshd\.toml:3   score 0\.2   ban 10s   ip 192\.0\.2\.10
     Invalid user \.* from %ip% port \ed+
 1 of 12 rules matched
 .fi
 .RE
 .PP
-Watch what it would do for a day without doing any of it:
+The \f[CR]:3\f[R] is the rule's position in its file, counting \f[CR][[rule]]\f[R] blocks from 1\.
+.PP
+Watch what it would do for a day, without doing any of it:
 .RS
 .PP
 .nf
@@ -192,7 +204,7 @@ flagger \-\-dry\-run
 .fi
 .RE
 .PP
-Ask a running daemon what it is tracking:
+Ask a running daemon what it's tracking:
 .RS
 .PP
 .nf
@@ -201,19 +213,20 @@ journalctl \-u flagger \-n 50
 .fi
 .RE
 
-.SS "SEE ALSO"
+.SH "BUGS"
+.PP
+\f[CR]flagger\f[R] is \f[CR]NOT A SECURITY SOLUTION\f[R]\. It cuts down log clutter and the
+resources wasted on hostile traffic, and it pays for that by sometimes denying
+access to valid users\. It does nothing about a password guess that succeeds\.
+.PP
+Think about what it is: a program whose entire job is to create a denial of
+service\. Put it on a host whose real users connect from lots of changing
+addresses, and sooner or later it will lock one of them out\. A mistyped
+username is enough\. Put the addresses that must never be banned in \f[CR]allow\f[R] in
+flagger\.toml(5), and run with \f[CR]\-\-dry\-run\f[R] before you trust it with a service
+that matters\.
+
+.SH "SEE ALSO"
 .PP
 flagger\.toml(5), flagger\.rules(5), nft(8), systemd\.journal\-fields(7),
 sd\-journal(3), systemd\-journald\.service(8)
-
-.SS "BUGS"
-.PP
-\f[CR]flagger\f[R] is \f[CR]NOT A SECURITY SOLUTION\f[R]\. It reduces log clutter and the resources
-wasted on hostile traffic, at the cost of denying access to potentially valid
-users\. It does not protect against a password guess that succeeds\.
-.PP
-By itself it is a program whose entire function is to create a denial of
-service\. Deployed on a host whose legitimate users connect from many changing
-addresses, it will eventually lock one of them out \-\- a mistyped username is
-enough\. Use \f[CR]allow\f[R] in flagger\.toml(5) for addresses that must never be banned,
-and \f[CR]\-\-dry\-run\f[R] before trusting it with a service that matters\.

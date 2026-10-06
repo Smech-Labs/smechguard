@@ -1,189 +1,249 @@
 .TH "FLAGGER.TOML" 5
 
-.SH "flagger.toml"
+.SH "NAME"
 .PP
-Configuration file for flagger(8)\.
+flagger\.toml \- configuration file for flagger(8)
 
-.SS "SYNOPSIS"
+.SH "SYNOPSIS"
 .PP
 \f[CR]/etc/flagger/flagger\.toml\f[R]
 
-.SS "DESCRIPTION"
+.SH "DESCRIPTION"
 .PP
-TOML\. Every key is optional; the built\-in defaults run a working sshd setup, so
-an absent file is not an error\. Rules live in separate files \-\- see
+You don't need this file\. The built\-in defaults run a working sshd setup, and
+an absent file isn't an error\. You write one when you want to change how long
+bans last, how hard repeat offenders are hit, which networks are never touched,
+or where state is kept\. The rules themselves live in separate files, see
 flagger\.rules(5)\.
 .PP
-Every key is validated\. An unrecognised key, a misspelled one, or a value that
-does not parse is a startup failure naming the file and the key, not something
-quietly ignored\. Run \f[CR]flagger \-\-check\f[R] after editing to see the resolved
-configuration, including what each setting actually works out to\.
-.PP
-\f[B]Table ordering matters\.\f[R] TOML binds a bare key to the most recent \f[CR][table]\f[R]
-header, so all the top\-level keys below must come \f[I]before\f[R] the first table\. A
-\f[CR]manage_rules\f[R] written under \f[CR][escalate]\f[R] becomes \f[CR]escalate\.manage_rules\f[R] and is
-rejected as unknown\.
+The format is TOML, and every key is optional\.
 
-.SS "TOP\-LEVEL KEYS"
+.SS "What happens when I make a typo?"
+.PP
+flagger(8) refuses to start, and tells you the file and the key\. Every key is
+validated\. An unknown key, a misspelled one, or a value that doesn't parse is a
+startup failure, never something quietly ignored\. A ban daemon running on
+settings you didn't mean is worse than one that doesn't run\.
+.PP
+Run \f[CR]flagger \-\-check\f[R] after every edit\. It prints the resolved configuration,
+including what each setting actually works out to\.
+
+.SS "Where do top\-level keys go?"
+.PP
+Before the first \f[CR][table]\f[R]\. TOML binds a bare key to the most recent table
+header, so a \f[CR]manage_rules\f[R] written under \f[CR][escalate]\f[R] becomes
+\f[CR]escalate\.manage_rules\f[R], and is rejected as unknown\. This one bites everybody
+once\.
+
+.SS "Durations"
+.PP
+Anywhere a \f[I]duration\f[R] is accepted, write a string with units: \f[CR]"30s"\f[R], \f[CR]"15m"\f[R],
+\f[CR]"1h"\f[R], \f[CR]"2h30m"\f[R]\. The units are \f[CR]s\f[R], \f[CR]m\f[R], \f[CR]h\f[R] and \f[CR]d\f[R], and they can be
+combined\. A bare number is read as seconds, so tallow(1)'s \f[CR]expires=3600\f[R] still
+means an hour\. Anything over ten years is rejected\.
+
+.SH "TOP\-LEVEL KEYS"
 .TP
 \f[B]\f[CB]expires\f[B] = \f[BI]duration\f[B]\f[R]
 How long a score record lives, and how long a first offense is banned for\.
-Later offenses multiply this \-\- see \f[CR][escalate]\f[R]\. Default \f[CR]"1h"\f[R]\.
+Later offenses multiply this, see \f[CR][escalate]\f[R]\. Must be more than zero\.
+Default \f[CR]"1h"\f[R]\.
 .TP
 \f[B]\f[CB]ipv6\f[B] = \f[CB]true\f[B] | \f[CB]false\f[B] | \f[CB]"auto"\f[B]\f[R]
-Whether to create the IPv6 set and drop IPv6 traffic\. \f[CR]"auto"\f[R] checks for
-\f[CR]/proc/sys/net/ipv6\f[R]\. With IPv6 off, v6 addresses are still scored and
-logged, they are simply not blocked\. Default \f[CR]"auto"\f[R]\.
+Whether to create the IPv6 set and drop IPv6 traffic\. \f[CR]"auto"\f[R] checks
+whether \f[CR]/proc/sys/net/ipv6\f[R] exists\. With IPv6 off, v6 addresses are still
+scored and logged, they just aren't blocked\. Default \f[CR]"auto"\f[R]\.
 .TP
 \f[B]\f[CB]manage_rules\f[B] = \f[CB]true\f[B] | \f[CB]false\f[B]\f[R]
 Whether flagger(8) creates its nftables table at startup and removes it on
-exit\. Set \f[CR]false\f[R] to manage the ruleset yourself; see MANUAL FIREWALL SETUP\.
-Default \f[CR]true\f[R]\.
+exit\. Set it to \f[CR]false\f[R] to manage the ruleset yourself, see MANUAL FIREWALL
+SETUP\. Default \f[CR]true\f[R]\.
 .TP
 \f[B]\f[CB]allow\f[B] = [ \f[BI]cidr\f[B], \.\.\. ]\f[R]
-Networks that are never banned\. Entries are CIDR in either family; a bare
-address is a host route\. Host bits below the prefix are masked off, and
-\f[CR]\-\-check\f[R] prints the masked form, so \f[CR]192\.168\.1\.0/16\f[R] is shown back to you as
-\f[CR]192\.168\.0\.0/16\f[R]\. An address here is never scored and never joins a
-neighbourhood\.
+Networks that are never banned\. Entries are CIDR in either family, and a
+bare address means just that host\. An address in here is never scored and
+never counts toward a neighbourhood\.
+.IP
+Host bits below the prefix are masked off, and \f[CR]\-\-check\f[R] shows you the
+masked form: write \f[CR]192\.168\.1\.0/16\f[R] and you'll see \f[CR]192\.168\.0\.0/16\f[R] back\.
 .IP
 Default: \f[CR]127\.0\.0\.0/8\f[R], \f[CR]::1/128\f[R], \f[CR]10\.0\.0\.0/8\f[R], \f[CR]172\.16\.0\.0/12\f[R],
-\f[CR]192\.168\.0\.0/16\f[R]\. Setting this replaces the defaults; include them if you
-still want them\.
+\f[CR]192\.168\.0\.0/16\f[R]\. Setting this replaces the defaults, so include them if
+you still want them\. An empty list is allowed, but flagger(8) warns about
+it\.
 .IP
-Note that tallow(1) used leftmost string matching here, so \f[CR]whitelist=10\.\f[R]
-worked\. That is not valid CIDR and is rejected \-\- write \f[CR]10\.0\.0\.0/8\f[R]\.
+tallow(1) matched leftmost strings here, so \f[CR]whitelist=10\.\f[R] worked\. That
+isn't CIDR and it's rejected\. Write \f[CR]10\.0\.0\.0/8\f[R]\.
 
-.SS "DURATIONS"
-.PP
-Anywhere a \f[I]duration\f[R] is accepted, write a string with units: \f[CR]"30s"\f[R], \f[CR]"15m"\f[R],
-\f[CR]"1h"\f[R], \f[CR]"2h30m"\f[R]\. Units are \f[CR]s\f[R], \f[CR]m\f[R], \f[CR]h\f[R], \f[CR]d\f[R] and may be combined\. A bare
-integer is read as seconds, so tallow(1)'s \f[CR]expires=3600\f[R] still means an hour\.
+.SH "[escalate]"
 
-.SS "[escalate]"
+.SS "Why do bans get longer?"
 .PP
-Repeat offenders are banned for longer each time:
+Because a one\-hour ban is a coffee break for a bot\. An address that keeps
+coming back gets a longer ban every time:
 .RS
 .PP
 .nf
 ttl(n) = min(expires * factor^(n\-1), max)
 .fi
 .RE
+.PP
+With the defaults that's 1h, 2h, 4h, 8h, 16h, 1d8h, 2d16h, 5d8h, and then 7d
+from there on\. \f[CR]flagger \-\-check\f[R] prints this ladder for your own settings\.
 .TP
 \f[B]\f[CB]factor\f[B] = \f[BI]integer\f[B]\f[R]
-Multiplier per further offense\. \f[CR]1\f[R] disables escalation entirely, which is
-tallow(1)'s flat behaviour\. Default \f[CR]2\f[R]\.
+Multiplier for each further offense\. \f[CR]1\f[R] turns escalation off, which is
+tallow(1)'s flat behaviour\. \f[CR]0\f[R] is rejected\. Default \f[CR]2\f[R]\.
 .TP
 \f[B]\f[CB]max\f[B] = \f[BI]duration\f[B]\f[R]
 Ceiling on an escalated ban\. Must be at least \f[CR]expires\f[R]\. Default \f[CR]"7d"\f[R]\.
 .TP
 \f[B]\f[CB]forget\f[B] = \f[BI]duration\f[B]\f[R]
-How long an address must stay quiet, measured from the end of its last ban,
-before its history is dropped and its ladder resets\. Default \f[CR]"7d"\f[R]\.
-.PP
-With the defaults, an address that keeps coming back is banned for 1h, 2h, 4h,
-8h, 16h, 32h, 64h, then 7d\. \f[CR]flagger \-\-check\f[R] prints this ladder for your
-settings\.
+How long an address has to stay quiet, counted from the end of its last
+ban, before its history is dropped and its ladder starts over\. Default
+\f[CR]"7d"\f[R]\.
 
-.SS "[subnet]"
+.SH "[subnet]"
+
+.SS "Why does my neighbour count against me?"
 .PP
-Abuse clusters\. An address that starts probing from a network which has already
-produced bans is rarely a coincidence, so offenders are aggregated by network
-and bans already earned there count against everything else in it\.
+Abuse clusters\. An address that starts probing from a network that has already
+earned bans is rarely a coincidence\. So offenders are grouped by network, and
+the bans already earned there count against everything else in it\.
 .PP
-The effect is twofold: scores are multiplied by \f[CR]1 + neighbours * multiplier\f[R],
-capped at \f[CR]max\f[R]; and the neighbour count is added to the escalation rung, so a
-first offense next to three banned neighbours is banned as if it were a fourth\.
+That works two ways\. Scores are multiplied by \f[CR]1 + neighbours * multiplier\f[R],
+capped at \f[CR]max\f[R]\. And the neighbour count is added to the address's rung on the
+escalation ladder, so a first offense next to three banned neighbours is banned
+as if it were a fourth\.
+.PP
+It can never ban an address that has done nothing\. The penalty is a
+multiplier, and any multiple of no activity is still none\. All it does is make
+an address in a bad neighbourhood reach the threshold sooner, and stay banned
+longer when it gets there\.
+.PP
+An address's own repeat offenses don't count as its own bad neighbours\. A lone
+persistent bot climbs its own ladder, and no faster\.
 .TP
 \f[B]\f[CB]v4\f[B] = \f[BI]prefix length\f[B]\f[R]
-IPv4 aggregation width, \f[CR]0\f[R]\.\.\f[CR]32\f[R]\. \f[CR]0\f[R] disables aggregation for IPv4\.
-Default \f[CR]24\f[R]\.
+IPv4 grouping width, \f[CR]0\f[R] to \f[CR]32\f[R]\. \f[CR]0\f[R] turns grouping off for IPv4\. Default
+\f[CR]24\f[R]\.
 .TP
 \f[B]\f[CB]v6\f[B] = \f[BI]prefix length\f[B]\f[R]
-IPv6 aggregation width, \f[CR]0\f[R]\.\.\f[CR]128\f[R]\. \f[CR]0\f[R] disables it\. Default \f[CR]64\f[R], because a
-\f[CR]/64\f[R] is the standard single allocation\. Per\-address tracking is close to
-useless against IPv6 \-\- an attacker holding a \f[CR]/64\f[R] has more addresses than
-you will ever see, and each one looks new\.
+IPv6 grouping width, \f[CR]0\f[R] to \f[CR]128\f[R]\. \f[CR]0\f[R] turns it off\. Default \f[CR]64\f[R], because
+a \f[CR]/64\f[R] is the standard single allocation\. Tracking single addresses is
+close to useless against IPv6: an attacker holding a \f[CR]/64\f[R] has more
+addresses than you will ever see, and each one looks new\.
 .TP
 \f[B]\f[CB]multiplier\f[B] = \f[BI]float\f[B]\f[R]
-Score gain per ban already earned by a \f[I]neighbour\f[R]\. \f[CR]0\f[R] disables score
-scaling while leaving the ladder stacking in place\. Default \f[CR]0\.5\f[R]\.
+Score gain for each ban a \f[I]neighbour\f[R] has already earned\. \f[CR]0\f[R] turns score
+scaling off and leaves the ladder stacking in place\. Can't be negative\.
+Default \f[CR]0\.5\f[R]\.
 .TP
 \f[B]\f[CB]max\f[B] = \f[BI]float\f[B]\f[R]
 Ceiling on the multiplier\. Must be at least \f[CR]1\.0\f[R]\. Default \f[CR]4\.0\f[R]\.
-.PP
-An address's own repeat offenses are not counted as its own bad neighbours, so
-a lone persistent bot escalates through its own ladder and no faster\.
-.PP
-This can never ban an address that has done nothing: the penalty is a
-multiplier, and any multiple of no activity is still none\. It only means an
-address in a bad neighbourhood reaches the threshold sooner and is held longer
-when it does\.
-.PP
-\f[B]The default is deliberately sharp\.\f[R] Rule scores stack within one message: an
-sshd root password failure matches both the general failure rule (0\.2) and the
-root\-specific one (0\.5), for 0\.7\. One banned neighbour scales that to 1\.05, so
-it crosses on the first message\. That is intended \-\- a direct SSH attempt as
-root next door to a known offender does not get a second chance\. Set
-\f[CR]multiplier = 0\.25\f[R] if you want one\.
 
-.SS "[state]"
+.SS "Isn't the default a bit harsh?"
 .PP
-Scores, offense counts and per\-network history are written to a file so that a
-restart or a reboot does not hand every offender a clean slate\. Without it, an
-attacker resets their own escalation ladder by waiting for you to restart the
-service\.
+Yes, on purpose\. Rule scores add up within one message: an sshd root password
+failure matches both the general failure rule (0\.2) and the root\-specific one
+(0\.5), for 0\.7\. One banned neighbour scales that to 1\.05, so it's banned on
+the first message\. A direct root login attempt next door to a known offender
+doesn't get a second chance\. If you want it to get one, set
+\f[CR]multiplier = 0\.25\f[R]\.
+
+.SH "[state]"
+
+.SS "Why keep state at all?"
+.PP
+Without it, an attacker resets their own escalation ladder by waiting for you
+to restart the service\. So scores, offense counts and per\-network history are
+written to a file, and a restart or a reboot doesn't hand every offender a
+clean slate\. Bans still in force are pushed back into the firewall at startup,
+before the service reports itself ready\.
+.PP
+The file is TOML, so you can read it\. It stores time \f[I]remaining\f[R] rather than
+timestamps, so downtime is subtracted on load, and anything that ran out while
+flagger(8) wasn't running stays gone\. A missing, corrupt or future\-version
+file is a warning and an empty tracker\. It's never a reason to refuse to start,
+because a host with no filtering at all is worse than one that forgot\.
 .TP
 \f[B]\f[CB]path\f[B] = \f[BI]path\f[B]\f[R]
-Where to keep it\. An empty string disables persistence entirely\. Default
+Where to keep it\. An empty string turns persistence off entirely\. Default
 \f[CR]"/var/lib/flagger/state\.toml"\f[R]\.
 .TP
 \f[B]\f[CB]interval\f[B] = \f[BI]duration\f[B]\f[R]
-How often to write while running, which bounds what an unclean shutdown
-costs\. \f[CR]0\f[R] writes only on exit\. Default \f[CR]"15m"\f[R]\.
+How often to write it while running, which bounds what an unclean shutdown
+costs you\. \f[CR]0\f[R] writes only on exit\. Default \f[CR]"15m"\f[R]\.
 .TP
 \f[B]\f[CB]max_records\f[B] = \f[BI]integer\f[B]\f[R]
-Ceiling on tracked addresses, applied separately to tracked networks\. \f[CR]0\f[R]
-means unlimited\. Default \f[CR]25000\f[R]\.
-.IP
-Retention bounds how \f[I]long\f[R] a record lives, not how many there are: a hard
-enough scan produces arbitrarily many distinct addresses inside one
-\f[CR]escalate\.forget\f[R] window\. This is the backstop\. When it is reached, the least
-valuable records go first \-\- never\-banned before banned, then fewer offenses,
-then less time left \-\- and flagger(8) logs that it has started doing so\.
-.IP
-Raise it if you would rather keep the history and pay the size; lower
-\f[CR]escalate\.forget\f[R] if you would rather have fewer records to begin with\.
-.PP
-The file is TOML and can be read directly\. It stores time \f[I]remaining\f[R] rather
-than timestamps, so downtime is subtracted on load and anything that ran out
-while flagger(8) was not running does not come back\. A missing, corrupt or
-future\-version file is a warning and an empty tracker, never a refusal to
-start\.
-.PP
-Size is roughly 170 bytes per tracked address, so the default \f[CR]max_records\f[R] of
-25000 caps the file at about 4 MB and its load at under two seconds\. For scale,
-ten thousand addresses is about 1\.7 MB and a hundred thousand about 17 MB,
-taking some seconds to read at startup \-\- which is why the cap exists\.
-.PP
-Below the cap, the number of addresses is bounded by retention rather than by
-traffic: a banned one is held for its ban plus \f[CR]escalate\.forget\f[R], one merely
-scored for \f[CR]expires\f[R]\. With the defaults that is a fourteen\-day window for
-banned addresses\.
-.PP
-Bans still in force are pushed back into the firewall at startup, before the
-service reports itself ready\.
+Ceiling on tracked addresses, and separately on tracked networks\. \f[CR]0\f[R]
+means no limit\. Default \f[CR]25000\f[R]\.
 
-.SS "[paths]"
+.SS "How big does it get?"
+.PP
+Retention bounds how \f[I]long\f[R] a record lives, not how many there are\. A banned
+address is kept for its ban plus \f[CR]escalate\.forget\f[R], one that was only scored
+for \f[CR]expires\f[R]\. With the defaults that's a window of about two weeks for banned
+addresses\. But a hard enough scan can produce any number of distinct addresses
+inside one window, and that's what \f[CR]max_records\f[R] is for\.
+.PP
+When it's reached, the least valuable records go first: never\-banned before
+banned, then fewer offenses, then less time left\. flagger(8) logs that it has
+started doing so\.
+.PP
+It's roughly 170 bytes per tracked address\. The default of 25000 caps the file
+at about 4 MB, and its load at under two seconds\. For scale, ten thousand
+addresses is about 1\.7 MB, and a hundred thousand about 17 MB, which takes some
+seconds to read at startup\. That's why the cap exists\.
+.PP
+Raise it if you'd rather keep the history and pay for the size\. Lower
+\f[CR]escalate\.forget\f[R] if you'd rather have fewer records to begin with\.
+
+.SH "[paths]"
 .TP
 \f[B]\f[CB]nft\f[B] = \f[BI]path\f[B]\f[R]
 The nft(8) binary\. Default \f[CR]"/usr/sbin/nft"\f[R]\.
-.PP
-There is no \f[CR]backend\f[R] key: nftables is the only backend\. tallow(1) also carried
-firewall\-cmd and iptables, but firewalld has used the nftables backend for years
-and those paths were the least tested code in it\.
 
-.SS "EXAMPLE"
+.SS "Where's the backend key?"
+.PP
+There isn't one\. nftables is the only backend\. tallow(1) also carried
+firewall\-cmd and iptables, but firewalld has used the nftables backend for
+years, and those paths were the least tested code in it\.
+
+.SH "MANUAL FIREWALL SETUP"
+.PP
+With \f[CR]manage_rules = false\f[R], flagger(8) adds and removes set elements, and
+creates nothing\. Build the table yourself before you start it, with your own
+\f[CR]expires\f[R] in place of the timeouts:
+.RS
+.PP
+.nf
+nft \-f \- <<\(aqEOF\(aq
+add table inet flagger
+add set inet flagger v4 { type ipv4_addr; flags timeout; timeout 3600s; }
+add set inet flagger v6 { type ipv6_addr; flags timeout; timeout 3600s; }
+add chain inet flagger input { type filter hook input priority filter; policy accept; }
+add rule inet flagger input ip saddr @v4 drop
+add rule inet flagger input ip6 saddr @v6 drop
+EOF
+.fi
+.RE
+.PP
+And to remove it afterwards:
+.RS
+.PP
+.nf
+nft delete table inet flagger
+.fi
+.RE
+.PP
+Leave out the two \f[CR]v6\f[R] lines if IPv6 is off\. This is exactly what flagger(8)
+sends when it manages the ruleset itself, except that it also flushes the
+chain first, so a restart doesn't stack up a second copy of the drop rules\.
+
+.SH "EXAMPLES"
+.PP
+The defaults written out, plus one office address that must never be banned:
 .RS
 .PP
 .nf
@@ -219,38 +279,10 @@ interval = "15m"
 nft = "/usr/sbin/nft"
 .fi
 .RE
+.PP
+Note that \f[CR]allow\f[R] sits above \f[CR][escalate]\f[R]\. Move it below and it's
+\f[CR]escalate\.allow\f[R], which is rejected\.
 
-.SS "MANUAL FIREWALL SETUP"
-.PP
-With \f[CR]manage_rules = false\f[R], flagger(8) adds and removes set elements but
-creates nothing\. Build the table yourself before starting it, substituting your
-\f[CR]expires\f[R] for the timeouts:
-.RS
-.PP
-.nf
-nft \-f \- <<\(aqEOF\(aq
-add table inet flagger
-add set inet flagger v4 { type ipv4_addr; flags timeout; timeout 3600s; }
-add set inet flagger v6 { type ipv6_addr; flags timeout; timeout 3600s; }
-add chain inet flagger input { type filter hook input priority filter; policy accept; }
-add rule inet flagger input ip saddr @v4 drop
-add rule inet flagger input ip6 saddr @v6 drop
-EOF
-.fi
-.RE
-.PP
-and to remove it afterwards:
-.RS
-.PP
-.nf
-nft delete table inet flagger
-.fi
-.RE
-.PP
-Omit the two \f[CR]v6\f[R] lines if IPv6 is disabled\. This is exactly what flagger(8)
-sends when it manages the ruleset itself, except that it also flushes the chain
-first so that a restart does not stack a second copy of the drop rules\.
-
-.SS "SEE ALSO"
+.SH "SEE ALSO"
 .PP
 flagger(8), flagger\.rules(5), nft(8)
