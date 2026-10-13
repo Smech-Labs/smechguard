@@ -153,15 +153,18 @@ version-check: build
 	fi; \
 	echo "$$got"
 
-# make bump NEW=x.y.z -- edit the version and commit it. Tag after.
+# make bump [NEW=x.y.z] -- edit the version and commit it. Tag after.
 #
 # Cargo.lock carries the version too, and it is tracked because it is what
 # rust_plan reads to compute the lock closure. Bumping only Cargo.toml leaves
 # the lock a version behind, and every --locked build then refuses to run --
 # including distcheck, so the breakage would surface at release time. `cargo
 # metadata` re-resolves and rewrites the lock without compiling anything.
+# Without NEW, bump takes the next patch release.
+NEW ?= $(shell echo '$(VERSION)' | awk -F. -v OFS=. '{ $$NF++; print }')
+
 bump:
-	@test -n "$(NEW)" || { echo "usage: make bump NEW=<version>" >&2; exit 1; }
+	@test -n "$(NEW)" || { echo "usage: make bump [NEW=<version>]" >&2; exit 1; }
 	@git diff --quiet -- Cargo.toml Cargo.lock \
 		|| { echo "Cargo.toml or Cargo.lock has uncommitted changes" >&2; exit 1; }
 	sed -i 's/^version = "$(VERSION)"$$/version = "$(NEW)"/' Cargo.toml
@@ -218,7 +221,7 @@ help:
 	@echo "  man-read       page through each rendered page"
 	@echo "  version        print the manifest version"
 	@echo "  version-check  assert the built binary agrees with the manifest"
-	@echo "  bump NEW=x.y.z bump the version and commit it, lock included"
+	@echo "  bump           bump to the next patch release (or NEW=x.y.z), commit it"
 	@echo "  tag            annotated tag $(VERSION), clean tree only"
 	@echo "  dist           $(TARBALL) + .sha256"
 	@echo "  distcheck      unpack the tarball elsewhere and run the suite"
