@@ -284,6 +284,8 @@ impl<B: Backend> Daemon<B> {
                             logwarn!("journal position lost (vacuumed?); resuming at the tail");
                         }
                         journal.seek_tail()?;
+                        // Else the vacuumed cursor fails again on every later Invalidate.
+                        last = journal.cursor();
                     }
                 }
                 Ok(_) => {}
@@ -706,8 +708,9 @@ mod tests {
         read: u32,
         reseeks: u32,
         resumes: u32,
-        /// The journal vacuumed the last-read entry away.
+        /// The journal vacuumed every entry read so far.
         lost: bool,
+        at_tail: bool,
     }
 
     impl Script {
@@ -728,6 +731,7 @@ mod tests {
         fn advance(&mut self) -> io::Result<bool> {
             self.current = self.batch.pop_front();
             self.read += u32::from(self.current.is_some());
+            self.at_tail &= self.current.is_none();
             Ok(self.current.is_some())
         }
         fn field(&self, name: &str) -> Option<String> {
@@ -737,14 +741,18 @@ mod tests {
         fn seek_tail(&mut self) -> io::Result<()> {
             self.reseeks += 1;
             self.batch.clear();
+            self.at_tail = true;
             Ok(())
         }
         fn cursor(&self) -> Option<String> {
+            if self.at_tail {
+                return Some("tail".to_string());
+            }
             (self.read > 0).then(|| self.read.to_string())
         }
-        fn resume_after(&mut self, _: &str) -> io::Result<bool> {
+        fn resume_after(&mut self, cursor: &str) -> io::Result<bool> {
             self.resumes += 1;
-            Ok(!self.lost)
+            Ok(!self.lost || cursor == "tail")
         }
     }
 
@@ -801,6 +809,19 @@ mod tests {
         watch(&mut d, &mut script).unwrap_err();
         assert_eq!((script.resumes, script.reseeks), (1, 1));
         assert_eq!(d.tracker.len(), 1);
+    }
+
+    /// The tail becomes the new position, so the next Invalidate resumes there.
+    #[test]
+    fn a_lost_position_is_replaced_by_the_tail() {
+        let mut d = daemon(true);
+        let mut script = Script { lost: true, ..Script::default() }
+            .step(Wait::Append, vec![sshd_entry("192.0.2.4")])
+            .step(Wait::Invalidate, vec![sshd_entry("192.0.2.5")])
+            .step(Wait::Invalidate, vec![sshd_entry("192.0.2.6")]);
+        watch(&mut d, &mut script).unwrap_err();
+        assert_eq!((script.resumes, script.reseeks), (2, 1));
+        assert_eq!(d.tracker.len(), 2);
     }
 
     #[test]
