@@ -191,6 +191,7 @@ impl Journal {
         // SAFETY: on success `raw` is a NUL-terminated string sd-journal
         // allocated for us; it is copied, then freed exactly once.
         let cursor = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+        // SAFETY: `raw` was malloc'd by sd-journal and is not used after this.
         unsafe { libc::free(raw.cast()) };
         Some(cursor)
     }
