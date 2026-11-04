@@ -1,6 +1,6 @@
 //! Raw sd-journal bindings.
 //!
-//! The whole binding, hand-written rather than pulled in as a crate: thirteen
+//! The whole binding, hand-written rather than pulled in as a crate: fourteen
 //! functions against a library flagger already has to link. This file and
 //! `mod.rs` contain all the `unsafe` in the tree.
 //!
@@ -25,6 +25,13 @@ pub const SD_JOURNAL_INVALIDATE: c_int = 2;
 unsafe extern "C" {
     pub fn sd_journal_open(ret: *mut *mut sd_journal, flags: c_int) -> c_int;
     pub fn sd_journal_close(j: *mut sd_journal);
+    /// Tests open a scratch directory, so they need no readable system journal.
+    #[cfg(test)]
+    pub fn sd_journal_open_directory(
+        ret: *mut *mut sd_journal,
+        path: *const c_char,
+        flags: c_int,
+    ) -> c_int;
 
     pub fn sd_journal_add_match(
         j: *mut sd_journal,

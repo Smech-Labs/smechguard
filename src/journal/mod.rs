@@ -65,6 +65,19 @@ impl Journal {
         Ok(Journal { ptr })
     }
 
+    #[cfg(test)]
+    fn open_directory(dir: &std::path::Path) -> Result<Journal> {
+        use std::os::unix::ffi::OsStrExt;
+        let c = CString::new(dir.as_os_str().as_bytes()).expect("no NUL in a temp path");
+        let mut ptr: *mut sys::sd_journal = ptr::null_mut();
+        // SAFETY: as in `open`; `c` is NUL-terminated and outlives the call.
+        check(
+            unsafe { sys::sd_journal_open_directory(&mut ptr, c.as_ptr(), 0) },
+            "sd_journal_open_directory",
+        )?;
+        Ok(Journal { ptr })
+    }
+
     /// Install the filters, one disjunction-separated block per rule group.
     ///
     /// sd-journal ORs matches on the same field and ANDs across different
@@ -420,5 +433,44 @@ mod tests {
         // No entry is selected, so every field read must decline rather than
         // panic or return garbage.
         assert!(j.field("NO_SUCH_FIELD_AT_ALL").is_none());
+    }
+
+    /// Through the trait the daemon uses, on an empty journal any host can open.
+    fn drive_empty<S: Source>(s: &mut S) {
+        s.seek_tail().expect("seek_tail");
+        assert!(!s.advance().expect("advance"));
+        assert_eq!(s.cursor(), None);
+        assert_eq!(s.field("MESSAGE"), None);
+        s.wait(Duration::ZERO).expect("wait");
+        let absent = "s=0123456789abcdef0123456789abcdef;i=1;b=0123456789abcdef0123456789abcdef;\
+                      m=1;t=1;x=1";
+        assert!(!s.resume_after(absent).expect("resume_after"));
+    }
+
+    #[test]
+    fn an_empty_journal_reads_nothing_through_the_source_trait() {
+        let dir = std::env::temp_dir().join(format!("flagger-journal-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut j = Journal::open_directory(&dir).expect("open an empty directory");
+        drive_empty(&mut j);
+        drop(j);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_real_entry_yields_its_fields() {
+        let Ok(mut j) = Journal::open() else {
+            eprintln!("skipping: journal unavailable");
+            return;
+        };
+        j.seek_tail().expect("seek_tail");
+        if j.cursor().is_none() {
+            eprintln!("skipping: no readable entries");
+            return;
+        }
+        // journald stamps _BOOT_ID on every entry it writes.
+        let boot = j.field("_BOOT_ID").expect("_BOOT_ID");
+        assert_eq!(boot.len(), 32, "{boot}");
+        assert!(boot.bytes().all(|b| b.is_ascii_hexdigit()), "{boot}");
     }
 }
