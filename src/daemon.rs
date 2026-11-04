@@ -191,7 +191,16 @@ impl<B: Backend> Daemon<B> {
         let mut journal = crate::journal::Journal::open()?;
         journal.add_matches(&self.rules.match_groups())?;
         journal.seek_tail()?;
+        self.run_with(&mut journal, &signals::exiting, &signals::take_dump_request)
+    }
 
+    /// Everything after the journal is open, so tests can drive it with a script.
+    fn run_with<S: Source>(
+        &mut self,
+        journal: &mut S,
+        exiting: &dyn Fn() -> bool,
+        take_dump_request: &dyn Fn() -> bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if self.dry_run {
             logwarn!("dry run: scoring and logging only, the firewall is untouched");
         } else {
@@ -220,12 +229,7 @@ impl<B: Backend> Daemon<B> {
             if self.dry_run { "none (dry run)" } else { self.backend.name() }
         );
 
-        let watched = self.watch(
-            &mut journal,
-            watchdog,
-            &signals::exiting,
-            &signals::take_dump_request,
-        );
+        let watched = self.watch(journal, watchdog, exiting, take_dump_request);
 
         notify::stopping();
         loginfo!("exiting after {} ban(s), tracking {}", self.bans, self.tracker.len());
@@ -914,6 +918,69 @@ mod tests {
         };
         d.watch(&mut script, None, &|| false, &take).unwrap_err();
         assert_eq!(taken.get(), 3, "once per wait, including the failing one");
+    }
+
+    fn managed(state: PathBuf, fail_next: &[&str]) -> Daemon<Nft<Recorder>> {
+        let mut cfg = Config::default();
+        cfg.state.path = state;
+        let fail_next = fail_next.iter().map(|f| f.to_string()).collect();
+        let backend = Nft::new(Recorder { fail_next, ..Default::default() }, &cfg, true);
+        Daemon::new(cfg, rules(), backend, false)
+    }
+
+    fn sent(d: &Daemon<Nft<Recorder>>) -> Vec<String> {
+        d.backend.runner.calls.iter().map(|c| c.args.join(" ")).collect()
+    }
+
+    #[test]
+    fn an_unusable_backend_refuses_to_start() {
+        let mut d = managed(PathBuf::new(), &["list"]);
+        let mut script = Script::default();
+        let e = d.run_with(&mut script, &|| false, &|| false).unwrap_err().to_string();
+        assert!(e.contains("backend nft is not usable on this host"), "{e}");
+        assert_eq!(sent(&d), ["list tables"], "no setup after a failed probe");
+    }
+
+    #[test]
+    fn a_clean_exit_saves_then_tears_down() {
+        let path = scratch("run-exit");
+        let mut d = managed(path.clone(), &[]);
+        let mut script = Script::default().step(Wait::Timeout, vec![]);
+        d.run_with(&mut script, &|| true, &|| false).expect("a clean exit");
+        assert_eq!(sent(&d), ["list tables", "-f -", "delete table inet flagger"]);
+        assert!(path.exists(), "state saved on exit");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_failed_teardown_is_only_a_warning() {
+        let mut d = managed(PathBuf::new(), &["delete"]);
+        let mut script = Script::default().step(Wait::Timeout, vec![]);
+        d.run_with(&mut script, &|| true, &|| false).expect("teardown errors are not fatal");
+        assert_eq!(sent(&d).last().unwrap(), "delete table inet flagger");
+    }
+
+    /// The offense history survives a failed loop; the ruleset is left in place.
+    #[test]
+    fn a_failed_loop_still_saves_and_skips_teardown() {
+        let path = scratch("run-fail");
+        let mut d = managed(path.clone(), &[]);
+        let mut script = Script::default().step(Wait::Append, vec![sshd_entry("192.0.2.9")]);
+        let e = d.run_with(&mut script, &|| false, &|| false).unwrap_err().to_string();
+        assert_eq!(e, "end of script");
+        let text = std::fs::read_to_string(&path).expect("saved on the error path");
+        assert!(text.contains("192.0.2.9"), "{text}");
+        assert!(!sent(&d).iter().any(|c| c.starts_with("delete")), "{:?}", sent(&d));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_due_watchdog_ping_does_not_disturb_the_loop() {
+        let mut d = daemon(true);
+        let mut script = Script::default().step(Wait::Append, vec![sshd_entry("192.0.2.10")]);
+        let e = d.watch(&mut script, Some(Duration::ZERO), &|| false, &|| false).unwrap_err();
+        assert_eq!(e.to_string(), "end of script");
+        assert_eq!(d.tracker.len(), 1);
     }
 
     #[test]
